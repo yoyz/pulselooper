@@ -515,3 +515,24 @@ une data race réelle et plusieurs points de robustesse.
   - Test : `testResamplingQualityNearUnity` (sine 5 kHz, ratio 119.98/120,
     lofi) vérifie une erreur relative < 2 % (cubique ≈ 0.4 % ; nearest ≈ 37 %
     échouerait).
+
+
+- [x] **Sync MIDI avec les applications locales** (`src/core/midi_sync.cpp/.hpp`,
+  `src/ui/app.cpp`) :
+  - Le menu `M` liste déjà tous les ports ALSA (matériel + applis) ; ajout de
+    deux entrées `[VIRTUAL]` :
+    - `Master -> [VIRTUAL] PulseLooper Clock Out` : port virtuel ALSA
+      (`PulseLooper:PulseLooper Clock Out`) diffusant Start/Stop/Clock à tous
+      les abonnés (plusieurs applis et/ou matériel simultanément via
+      `aconnect`/`qpwgraph`).
+    - `Slave <- [VIRTUAL] PulseLooper Clock In` : port virtuel d'entrée
+      (`PulseLooper:PulseLooper Clock In`) recevant la sync de toute
+      application connectée.
+  - `startMasterVirtual()` / `startSlaveVirtual()` dans `MidiSync`, sélection
+    et statut dans le menu, tests `FakeMidiBackend` (port virtuel créé,
+    Start/Clock/Stop émis, entrée virtuelle traitée).
+  - Validation réelle RtMidi/ALSA : un second client RtMidi abonné à
+    `PulseLooper Clock Out` reçoit 38 clocks à 20.832 ms (min 20.775 / max
+    20.849 ms) ; un client externe envoyant Start/Clock/Stop sur
+    `PulseLooper Clock In` pilote bien le transport (playing, BPM 119.98,
+    beat 1.167) puis le stoppe.

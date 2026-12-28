@@ -741,14 +741,19 @@ public:
         outputOpen = true;
         return true;
     }
-    bool openVirtualInputPort(const std::string&, pl::MidiMessageCallback,
-                              std::string& error) override {
-        error = "not supported";
-        return false;
+    bool openVirtualInputPort(const std::string& name,
+                              pl::MidiMessageCallback cb,
+                              std::string&) override {
+        virtualInputName = name;
+        inCallback = std::move(cb);
+        inputOpen = true;
+        return true;
     }
-    bool openVirtualOutputPort(const std::string&, std::string& error) override {
-        error = "not supported";
-        return false;
+    bool openVirtualOutputPort(const std::string& name,
+                               std::string&) override {
+        virtualOutputName = name;
+        outputOpen = true;
+        return true;
     }
     void closeInputPort() override {
         inputOpen = false;
@@ -768,6 +773,8 @@ public:
     pl::MidiMessageCallback inCallback;
     bool inputOpen = false;
     bool outputOpen = false;
+    std::string virtualInputName;
+    std::string virtualOutputName;
     std::vector<pl::MidiMessage> sent;
     std::vector<std::chrono::steady_clock::time_point> sentAt;
 };
@@ -877,6 +884,58 @@ void testMidiSync() {
         }
         CHECK(std::abs(engine.clock().bpmTrim()) <= 0.5001);
         sync.stop();
+    }
+    // Virtual application-visible ports: master broadcasts clock to any
+    // external subscriber; slave receives clock/transport from connected apps.
+    {
+        pl::LooperEngine engine;
+        engine.clock().setSampleRate(48000);
+        engine.clock().setBpm(120.0);
+        engine.clock().setPlaying(true);
+        auto fake = std::make_unique<FakeMidiBackend>();
+        FakeMidiBackend* raw = fake.get();
+        pl::MidiSync sync(engine, std::move(fake));
+        std::string error;
+        CHECK(sync.startMasterVirtual(error));
+        CHECK(sync.mode() == pl::MidiSyncMode::Master);
+        CHECK(raw->outputOpen);
+        CHECK(raw->virtualOutputName == pl::MidiSync::kVirtualOutputName);
+        CHECK(sync.activePortIndex() == -1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        sync.stop();
+        CHECK(!raw->outputOpen);
+        bool sawStart = false, sawClock = false, sawStop = false;
+        for (const auto& m : raw->sent) {
+            if (m.empty()) continue;
+            if (m[0] == 0xFA) sawStart = true;
+            if (m[0] == 0xF8) sawClock = true;
+            if (m[0] == 0xFC) sawStop = true;
+        }
+        CHECK(sawStart);
+        CHECK(sawClock);
+        CHECK(sawStop);
+    }
+    {
+        pl::LooperEngine engine;
+        engine.clock().setSampleRate(48000);
+        engine.clock().setBpm(120.0);
+        engine.clock().setPlaying(false);
+        auto fake = std::make_unique<FakeMidiBackend>();
+        FakeMidiBackend* raw = fake.get();
+        pl::MidiSync sync(engine, std::move(fake));
+        std::string error;
+        CHECK(sync.startSlaveVirtual(error));
+        CHECK(sync.mode() == pl::MidiSyncMode::Slave);
+        CHECK(raw->inputOpen);
+        CHECK(raw->virtualInputName == pl::MidiSync::kVirtualInputName);
+        CHECK(sync.activePortIndex() == -1);
+        raw->inject({0xFA});
+        CHECK(engine.clock().isPlaying());
+        engine.clock().advance(1000);
+        raw->inject({0xF8});
+        CHECK(engine.clock().exactBeat() > 0.0);
+        sync.stop();
+        CHECK(!raw->inputOpen);
     }
     // Slave BPM estimation: jittered incoming clocks must be regressed over a
     // window and deadbanded instead of re-scaling track playback at every tick.

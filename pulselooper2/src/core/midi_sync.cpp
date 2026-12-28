@@ -135,6 +135,55 @@ bool MidiSync::startMaster(unsigned int outputPortIndex, std::string& error) {
     return true;
 }
 
+bool MidiSync::startMasterVirtual(std::string& error) {
+    error.clear();
+    if (!backend_) {
+        error = "no MIDI backend";
+        return false;
+    }
+    stop();
+    if (!backend_->openVirtualOutputPort(kVirtualOutputName, error)) {
+        return false;
+    }
+    activePort_.store(-1);
+    mode_.store(MidiSyncMode::Master);
+    masterRunning_.store(true);
+    masterThread_ = std::thread(&MidiSync::masterLoop, this);
+    return true;
+}
+
+bool MidiSync::startSlaveVirtual(std::string& error) {
+    error.clear();
+    if (!backend_) {
+        error = "no MIDI backend";
+        return false;
+    }
+    stop();
+    if (!backend_->openVirtualInputPort(
+            kVirtualInputName,
+            [this](const MidiMessage& message) { handleMidiMessage(message); },
+            error)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(slaveMutex_);
+        slaveStarted_ = false;
+        ignoreClocksUntilStart_ = false;
+        resetSlaveTickHistoryLocked();
+        slaveBpmLocked_ = false;
+        lastSlaveBpmUpdateTime_ = 0.0;
+        smoothedBpm_ = 0.0;
+        slavePhaseRef_ = 0.0;
+        slavePhaseError_ = 0.0;
+        slavePhaseRefSet_ = false;
+        ticksSinceStart_ = 0;
+        engine_.clock().setBpmTrim(0.0);
+    }
+    activePort_.store(-1);
+    mode_.store(MidiSyncMode::Slave);
+    return true;
+}
+
 bool MidiSync::startSlave(unsigned int inputPortIndex, std::string& error) {
     error.clear();
     if (!backend_) {

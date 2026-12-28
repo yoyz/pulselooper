@@ -155,6 +155,17 @@ Press `M` to open the MIDI sync menu (RtMidi backend):
   instead of jumping `exactBeat`; a hard phase snap only happens on gross
   desync (>0.25 beat). Track playback/recording follow the trimmed effective
   BPM, keeping loops and clock continuously aligned.
+- **Local applications (ALSA sequencer / PipeWire patchbay)**: the menu
+  lists all available ALSA MIDI ports (hardware and local software clients)
+  directly. Two `[VIRTUAL]` entries expose persistent application-visible
+  ports while selected:
+  - `Master -> [VIRTUAL] PulseLooper Clock Out`: broadcasts Start/Stop and
+    24-PPQN clocks to every subscribed application/hardware (connect several
+    apps or the Analog Rytm at once with `aconnect` or `qpwgraph`).
+  - `Slave <- [VIRTUAL] PulseLooper Clock In`: accepts transport/clock from
+    any application connected to that port.
+  The port names are `PulseLooper:PulseLooper Clock Out` and
+  `PulseLooper:PulseLooper Clock In` in `aconnect -l`.
 
 ## Global configuration
 

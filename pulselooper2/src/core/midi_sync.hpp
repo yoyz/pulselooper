@@ -38,7 +38,15 @@ public:
 
     bool startMaster(unsigned int outputPortIndex, std::string& error);
     bool startSlave(unsigned int inputPortIndex, std::string& error);
+    // Expose/consume a virtual ALSA/PipeWire-visible MIDI port so any PC
+    // application (DAW, sequencer, synth...) can subscribe to PulseLooper's
+    // clock output or send clock/transport into it.
+    bool startMasterVirtual(std::string& error);
+    bool startSlaveVirtual(std::string& error);
     void stop();
+
+    static constexpr const char* kVirtualOutputName = "PulseLooper Clock Out";
+    static constexpr const char* kVirtualInputName = "PulseLooper Clock In";
 
     // Called by the MIDI input callback (slave mode).
     void handleMidiMessage(const MidiMessage& message);

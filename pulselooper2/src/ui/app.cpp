@@ -756,61 +756,103 @@ void App::openMidiMenu() {
     auto outputs = midiSync_->backend()->listOutputPorts(error);
     auto inputs = midiSync_->backend()->listInputPorts(error);
 
+    const int virtualOutIdx = 1;
+    const int outFirstIdx = 2;
+    const int virtualInIdx =
+        outFirstIdx + static_cast<int>(outputs.size());
+    const int inFirstIdx = virtualInIdx + 1;
+
     std::vector<std::string> options;
     options.emplace_back("Sync: OFF");
+    options.emplace_back(std::string("Master -> [VIRTUAL] ") +
+                         MidiSync::kVirtualOutputName);
     for (const auto& p : outputs) {
         options.emplace_back("Master -> [" + std::to_string(p.index) + "] " +
                              p.name);
     }
+    options.emplace_back(std::string("Slave  <- [VIRTUAL] ") +
+                         MidiSync::kVirtualInputName);
     for (const auto& p : inputs) {
         options.emplace_back("Slave  <- [" + std::to_string(p.index) + "] " +
                              p.name);
-    }
-    if (options.size() == 1) {
-        showStatus("No MIDI ports available");
     }
 
     int selected = 0;
     const int active = midiSync_->activePortIndex();
     if (midiSync_->mode() == MidiSyncMode::Master) {
-        for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
-            if (static_cast<int>(outputs[static_cast<std::size_t>(i)].index) ==
-                active) {
-                selected = 1 + i;
-                break;
+        if (active < 0) {
+            selected = virtualOutIdx;
+        } else {
+            for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
+                if (static_cast<int>(
+                        outputs[static_cast<std::size_t>(i)].index) == active) {
+                    selected = outFirstIdx + i;
+                    break;
+                }
             }
         }
     } else if (midiSync_->mode() == MidiSyncMode::Slave) {
-        for (int i = 0; i < static_cast<int>(inputs.size()); ++i) {
-            if (static_cast<int>(inputs[static_cast<std::size_t>(i)].index) ==
-                active) {
-                selected = 1 + static_cast<int>(outputs.size()) + i;
-                break;
+        if (active < 0) {
+            selected = virtualInIdx;
+        } else {
+            for (int i = 0; i < static_cast<int>(inputs.size()); ++i) {
+                if (static_cast<int>(
+                        inputs[static_cast<std::size_t>(i)].index) == active) {
+                    selected = inFirstIdx + i;
+                    break;
+                }
             }
         }
     }
 
     dropdown_->open(
         "MIDI Clock Sync (Master/Slave)", options, selected,
-        [this, outputs, inputs](int idx) {
+        [this, outputs, inputs, virtualOutIdx, outFirstIdx, virtualInIdx,
+         inFirstIdx](int idx) {
             std::string err;
             if (idx == 0) {
                 midiSync_->stop();
                 showStatus("MIDI sync OFF");
                 debugLog("MIDI sync -> OFF");
-            } else if (idx <= static_cast<int>(outputs.size())) {
-                const auto& p = outputs[static_cast<std::size_t>(idx - 1)];
-                if (midiSync_->startMaster(p.index, err)) {
-                    showStatus("MIDI Master -> " + p.name);
-                    debugLog("MIDI sync -> MASTER port " +
-                             std::to_string(p.index) + " " + p.name);
+            } else if (idx == virtualOutIdx) {
+                if (midiSync_->startMasterVirtual(err)) {
+                    showStatus(std::string("MIDI Master -> ") +
+                               MidiSync::kVirtualOutputName +
+                               " (connect in aconnect/qpwgraph)");
+                    debugLog("MIDI sync -> MASTER virtual " +
+                             std::string(MidiSync::kVirtualOutputName));
                 } else {
                     showStatus("MIDI error: " + err);
-                    debugLog("MIDI master start FAILED: " + err);
+                    debugLog("MIDI master virtual start FAILED: " + err);
                 }
-            } else {
-                const int inIdx =
-                    idx - 1 - static_cast<int>(outputs.size());
+            } else if (idx >= outFirstIdx && idx < virtualInIdx) {
+                const int outIdx = idx - outFirstIdx;
+                if (outIdx >= 0 &&
+                    outIdx < static_cast<int>(outputs.size())) {
+                    const auto& p =
+                        outputs[static_cast<std::size_t>(outIdx)];
+                    if (midiSync_->startMaster(p.index, err)) {
+                        showStatus("MIDI Master -> " + p.name);
+                        debugLog("MIDI sync -> MASTER port " +
+                                 std::to_string(p.index) + " " + p.name);
+                    } else {
+                        showStatus("MIDI error: " + err);
+                        debugLog("MIDI master start FAILED: " + err);
+                    }
+                }
+            } else if (idx == virtualInIdx) {
+                if (midiSync_->startSlaveVirtual(err)) {
+                    showStatus(std::string("MIDI Slave <- ") +
+                               MidiSync::kVirtualInputName +
+                               " (connect in aconnect/qpwgraph)");
+                    debugLog("MIDI sync -> SLAVE virtual " +
+                             std::string(MidiSync::kVirtualInputName));
+                } else {
+                    showStatus("MIDI error: " + err);
+                    debugLog("MIDI slave virtual start FAILED: " + err);
+                }
+            } else if (idx >= inFirstIdx) {
+                const int inIdx = idx - inFirstIdx;
                 if (inIdx >= 0 &&
                     inIdx < static_cast<int>(inputs.size())) {
                     const auto& p = inputs[static_cast<std::size_t>(inIdx)];
