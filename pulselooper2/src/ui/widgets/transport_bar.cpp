@@ -51,7 +51,8 @@ void TransportBar::draw(const Rect& area) {
     std::snprintf(bpmBuf, sizeof(bpmBuf), "%.2f", clock.bpm());
     const std::string text =
         std::string(" [") + playIcon + "] (Spc) | PAT: " + patternName +
-        " | BPM: " + bpmBuf + " (+/- , . B) | SIG: " + clock.timeSignature() +
+        " | BPM: " + bpmBuf + " (+/- , . B) | SIG: " +
+        clock.timeSignature() + " [t]" +
         " | BEAT: " + beatStr + " | MET: " + metroStatus + " [c]" +
         " | MIDI: " + midiStatus_;
     putText(area.y, area.x, fitText(text, area.w - 1),
