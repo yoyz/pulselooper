@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -179,6 +180,35 @@ struct Snapshot {
     uint32_t defaultRate = 48000;
 };
 
+// Last successfully enumerated graph. Async UI operations (openStream for a
+// device that was just listed, capture backend creation, ...) can resolve
+// their target from this cache without doing a blocking PipeWire round-trip.
+struct SnapshotCache {
+    std::mutex mutex;
+    bool valid = false;
+    Snapshot snapshot;
+};
+
+SnapshotCache& snapshotCache() {
+    static SnapshotCache cache;
+    return cache;
+}
+
+void storeSnapshotCache(const Snapshot& snapshot) {
+    SnapshotCache& cache = snapshotCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.snapshot = snapshot;
+    cache.valid = true;
+}
+
+bool loadSnapshotCache(Snapshot& out) {
+    SnapshotCache& cache = snapshotCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (!cache.valid) return false;
+    out = cache.snapshot;
+    return true;
+}
+
 NodeInfo parseNodeInfo(uint32_t id, const pw_node_info* info) {
     NodeInfo node;
     node.id = id;
@@ -258,11 +288,16 @@ struct BoundMeta {
 };
 
 struct EnumState {
+    enum class Phase { InitialSync, BindSync, Done };
     pw_main_loop* loop = nullptr;
     pw_context* context = nullptr;
     pw_core* core = nullptr;
     pw_registry* registry = nullptr;
     int seq = 0;
+    Phase phase = Phase::InitialSync;
+    bool completed = false;
+    bool timedOut = false;
+    std::string failure;
     std::vector<std::unique_ptr<BoundNode>> nodes;
     std::vector<std::unique_ptr<BoundMeta>> metas;
     std::map<uint32_t, NodeInfo> nodeInfos;
@@ -321,12 +356,38 @@ const pw_metadata_events& metadataEvents() {
     return events;
 }
 
+void finishEnumerationWithError(EnumState& st, const char* message) {
+    if (st.failure.empty()) st.failure = message;
+    if (st.loop) pw_main_loop_quit(st.loop);
+}
+
 void onCoreDone(void* data, uint32_t id, int seq) {
     auto* st = static_cast<EnumState*>(data);
     if (!st || !st->loop) return;
-    if (id == PW_ID_CORE && seq == st->seq) {
+    if (id != PW_ID_CORE || seq != st->seq) return;
+    if (st->phase == EnumState::Phase::InitialSync) {
+        // Initial registry burst is complete and all Node/Metadata binds have
+        // been queued. Issue a second sync after them so every node info and
+        // metadata property event is delivered before we finish.
+        st->phase = EnumState::Phase::BindSync;
+        const int next = pw_core_sync(st->core, PW_ID_CORE, st->seq);
+        if (next < 0) {
+            finishEnumerationWithError(*st, "pw_core_sync failed");
+            return;
+        }
+        st->seq = next;
+    } else if (st->phase == EnumState::Phase::BindSync) {
+        st->phase = EnumState::Phase::Done;
+        st->completed = true;
         pw_main_loop_quit(st->loop);
     }
+}
+
+void onSnapshotTimeout(void* data, uint64_t /*expirations*/) {
+    auto* st = static_cast<EnumState*>(data);
+    if (!st || !st->loop || st->completed) return;
+    st->timedOut = true;
+    pw_main_loop_quit(st->loop);
 }
 
 void onRegistryGlobal(void* data, uint32_t id, uint32_t /*permissions*/,
@@ -334,6 +395,7 @@ void onRegistryGlobal(void* data, uint32_t id, uint32_t /*permissions*/,
                       const spa_dict* props) {
     auto* st = static_cast<EnumState*>(data);
     if (!st || !st->registry || !type) return;
+    if (st->phase == EnumState::Phase::Done) return;
 
     if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
         pw_node* node = static_cast<pw_node*>(pw_registry_bind(
@@ -346,7 +408,11 @@ void onRegistryGlobal(void* data, uint32_t id, uint32_t /*permissions*/,
         pw_node_add_listener(node, &bound->listener, &nodeEvents(),
                              bound.get());
         st->nodes.push_back(std::move(bound));
-        st->seq = pw_core_sync(st->core, PW_ID_CORE, st->seq);
+        if (st->phase == EnumState::Phase::BindSync) {
+            // Late hotplug global; extend the bind sync so its info arrives.
+            const int next = pw_core_sync(st->core, PW_ID_CORE, st->seq);
+            if (next >= 0) st->seq = next;
+        }
         return;
     }
 
@@ -364,7 +430,10 @@ void onRegistryGlobal(void* data, uint32_t id, uint32_t /*permissions*/,
         pw_metadata_add_listener(meta, &bound->listener, &metadataEvents(),
                                  bound.get());
         st->metas.push_back(std::move(bound));
-        st->seq = pw_core_sync(st->core, PW_ID_CORE, st->seq);
+        if (st->phase == EnumState::Phase::BindSync) {
+            const int next = pw_core_sync(st->core, PW_ID_CORE, st->seq);
+            if (next >= 0) st->seq = next;
+        }
     }
 }
 
@@ -413,8 +482,29 @@ bool queryPipeWireSnapshot(Snapshot& out, std::string& error) {
     registryEvents.global = &onRegistryGlobal;
     pw_registry_add_listener(st.registry, &registryHook, &registryEvents, &st);
 
-    st.seq = pw_core_sync(st.core, PW_ID_CORE, st.seq);
-    pw_main_loop_run(st.loop);
+    // Bound the enumeration: the UI thread must never freeze forever if the
+    // PipeWire daemon/session manager is busy, restarting, or stuck while a
+    // device is being reconfigured.
+    struct spa_source* timer = pw_loop_add_timer(
+        pw_main_loop_get_loop(st.loop), &onSnapshotTimeout, &st);
+    if (timer) {
+        struct timespec value {};
+        value.tv_nsec = 500 * 1000 * 1000;  // 500 ms
+        struct timespec interval {};
+        pw_loop_update_timer(pw_main_loop_get_loop(st.loop), timer, &value,
+                             &interval, false);
+    }
+
+    st.seq = pw_core_sync(st.core, PW_ID_CORE, 0);
+    if (st.seq < 0) {
+        finishEnumerationWithError(st, "pw_core_sync failed");
+    }
+    if (st.failure.empty()) {
+        pw_main_loop_run(st.loop);
+    }
+    if (timer) {
+        pw_loop_destroy_source(pw_main_loop_get_loop(st.loop), timer);
+    }
 
     spa_hook_remove(&registryHook);
     pw_proxy_destroy(reinterpret_cast<pw_proxy*>(st.registry));
@@ -435,6 +525,15 @@ bool queryPipeWireSnapshot(Snapshot& out, std::string& error) {
     pw_context_destroy(st.context);
     pw_main_loop_destroy(st.loop);
 
+    if (!st.failure.empty()) {
+        error = st.failure;
+        return false;
+    }
+    if (st.timedOut || !st.completed) {
+        error = "timed out while enumerating PipeWire devices";
+        return false;
+    }
+
     out.nodes.clear();
     out.nodes.reserve(st.nodeInfos.size());
     for (auto& entry : st.nodeInfos) {
@@ -446,6 +545,7 @@ bool queryPipeWireSnapshot(Snapshot& out, std::string& error) {
     if (out.defaultRate < 8000 || out.defaultRate > 384000) {
         out.defaultRate = 48000;
     }
+    storeSnapshotCache(out);
     return true;
 }
 
@@ -1108,10 +1208,13 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
     }
 
     Snapshot snapshot;
-    std::string snapshotError;
-    if (!queryPipeWireSnapshot(snapshot, snapshotError)) {
-        error = "PipeWire: " + snapshotError;
-        return false;
+    bool fromCache = loadSnapshotCache(snapshot);
+    if (!fromCache) {
+        std::string snapshotError;
+        if (!queryPipeWireSnapshot(snapshot, snapshotError)) {
+            error = "PipeWire: " + snapshotError;
+            return false;
+        }
     }
 
     const NodeInfo* target = nullptr;
@@ -1119,70 +1222,110 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
     bool targetIsApp = false;
     bool captureSink = false;
 
-    if (wantOutput) {
-        if (config.outputDeviceId == kDefaultDevice) {
-            target = findDefaultSinkNode(snapshot);
-            if (!target) {
-                error = "PipeWire: no output sink available";
-                return false;
-            }
-        } else if (config.outputDeviceId > 0) {
-            target = findNodeById(
-                snapshot, static_cast<uint32_t>(config.outputDeviceId));
-            if (!target || (!target->isSink && !target->isDuplex) ||
-                target->ownStream) {
-                error = "PipeWire: output node " +
-                        std::to_string(config.outputDeviceId) +
-                        " not found";
+    auto resolveTarget = [&](const Snapshot& snap, const NodeInfo*& outTarget,
+                             bool& outIsMonitor, bool& outIsApp,
+                             bool& outCaptureSink,
+                             std::string& resolveError) -> bool {
+        outTarget = nullptr;
+        outIsMonitor = false;
+        outIsApp = false;
+        outCaptureSink = false;
+        if (wantOutput) {
+            if (config.outputDeviceId == kDefaultDevice) {
+                outTarget = findDefaultSinkNode(snap);
+                if (!outTarget) {
+                    resolveError = "PipeWire: no output sink available";
+                    return false;
+                }
+            } else if (config.outputDeviceId > 0) {
+                outTarget = findNodeById(
+                    snap, static_cast<uint32_t>(config.outputDeviceId));
+                if (!outTarget ||
+                    (!outTarget->isSink && !outTarget->isDuplex) ||
+                    outTarget->ownStream) {
+                    resolveError = "PipeWire: output node " +
+                                   std::to_string(config.outputDeviceId) +
+                                   " not found";
+                    return false;
+                }
+            } else {
+                resolveError = "PipeWire: invalid output device id " +
+                               std::to_string(config.outputDeviceId);
                 return false;
             }
         } else {
-            error = "PipeWire: invalid output device id " +
-                    std::to_string(config.outputDeviceId);
-            return false;
+            if (config.inputDeviceId == kDefaultDevice) {
+                outTarget = findDefaultSourceNode(snap, outIsMonitor);
+                if (!outTarget) {
+                    resolveError = "PipeWire: no input source available";
+                    return false;
+                }
+                outCaptureSink = outIsMonitor;
+            } else if (isAppStreamId(config.inputDeviceId)) {
+                const uint32_t nodeId =
+                    decodeAppStreamId(config.inputDeviceId);
+                outTarget = findNodeById(snap, nodeId);
+                if (!outTarget || !outTarget->isAppStream ||
+                    outTarget->ownStream) {
+                    resolveError = "PipeWire: application stream " +
+                                   std::to_string(nodeId) + " not found";
+                    return false;
+                }
+                outIsApp = true;
+            } else if (isMonitorStreamId(config.inputDeviceId)) {
+                const uint32_t nodeId =
+                    decodeMonitorStreamId(config.inputDeviceId);
+                outTarget = findNodeById(snap, nodeId);
+                if (!outTarget ||
+                    (!outTarget->isSink && !outTarget->isDuplex) ||
+                    outTarget->ownStream) {
+                    resolveError = "PipeWire: monitor stream " +
+                                   std::to_string(nodeId) + " not found";
+                    return false;
+                }
+                outIsMonitor = true;
+                outCaptureSink = true;
+            } else if (config.inputDeviceId > 0) {
+                outTarget = findNodeById(
+                    snap, static_cast<uint32_t>(config.inputDeviceId));
+                if (!outTarget ||
+                    (!outTarget->isSource && !outTarget->isDuplex) ||
+                    outTarget->ownStream) {
+                    resolveError = "PipeWire: input node " +
+                                   std::to_string(config.inputDeviceId) +
+                                   " not found";
+                    return false;
+                }
+            } else {
+                resolveError = "PipeWire: invalid input device id " +
+                               std::to_string(config.inputDeviceId);
+                return false;
+            }
         }
-    } else {
-        if (config.inputDeviceId == kDefaultDevice) {
-            target = findDefaultSourceNode(snapshot, targetIsMonitor);
-            if (!target) {
-                error = "PipeWire: no input source available";
+        return true;
+    };
+
+    std::string resolveError;
+    if (!resolveTarget(snapshot, target, targetIsMonitor, targetIsApp,
+                       captureSink, resolveError)) {
+        if (fromCache) {
+            // Cache may be stale (app stream just appeared, node replaced);
+            // confirm with one bounded live query before failing.
+            Snapshot fresh;
+            std::string freshError;
+            if (!queryPipeWireSnapshot(fresh, freshError)) {
+                error = resolveError + " (PipeWire query: " + freshError + ")";
                 return false;
             }
-            captureSink = targetIsMonitor;
-        } else if (isAppStreamId(config.inputDeviceId)) {
-            const uint32_t nodeId =
-                decodeAppStreamId(config.inputDeviceId);
-            target = findNodeById(snapshot, nodeId);
-            if (!target || !target->isAppStream || target->ownStream) {
-                error = "PipeWire: application stream " +
-                        std::to_string(nodeId) + " not found";
-                return false;
-            }
-            targetIsApp = true;
-        } else if (isMonitorStreamId(config.inputDeviceId)) {
-            const uint32_t nodeId =
-                decodeMonitorStreamId(config.inputDeviceId);
-            target = findNodeById(snapshot, nodeId);
-            if (!target || (!target->isSink && !target->isDuplex) ||
-                target->ownStream) {
-                error = "PipeWire: monitor stream " +
-                        std::to_string(nodeId) + " not found";
-                return false;
-            }
-            targetIsMonitor = true;
-            captureSink = true;
-        } else if (config.inputDeviceId > 0) {
-            target = findNodeById(
-                snapshot, static_cast<uint32_t>(config.inputDeviceId));
-            if (!target || (!target->isSource && !target->isDuplex) ||
-                target->ownStream) {
-                error = "PipeWire: input node " +
-                        std::to_string(config.inputDeviceId) + " not found";
+            snapshot = std::move(fresh);
+            fromCache = false;
+            if (!resolveTarget(snapshot, target, targetIsMonitor,
+                               targetIsApp, captureSink, resolveError)) {
+                error = resolveError;
                 return false;
             }
         } else {
-            error = "PipeWire: invalid input device id " +
-                    std::to_string(config.inputDeviceId);
+            error = resolveError;
             return false;
         }
     }

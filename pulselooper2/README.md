@@ -247,7 +247,12 @@ whenever the graph delay changes (`engine.latency.refresh` log line). This is
 significantly more accurate than RtAudio/Pulse where `getStreamLatency()`
 is often 0 and we only had a one-buffer fallback.
 
-`pipewire` requires a running PipeWire server. If it is absent or has no
+`pipewire` requires a running PipeWire server. Device enumeration is bounded
+by a 500 ms timeout so a busy/stuck PipeWire daemon can never freeze the TUI;
+successful snapshots are cached globally and used by stream opens (including
+the separate capture backend) so selecting an already-listed device does not
+perform another blocking graph query on the UI thread. The background refresh
+worker keeps the cache/device list up to date. If it is absent or has no
 devices, `auto` falls back to RtAudio; an explicit `--backend pipewire`
 reports the connection error. On a PipeWire desktop `rtaudio:pulse` goes
 through PipeWire-Pulse; in the vendored RtAudio the native `pipe` API is

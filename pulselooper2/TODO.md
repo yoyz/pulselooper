@@ -601,3 +601,24 @@ une data race réelle et plusieurs points de robustesse.
   - `json::serializeNested()` conserve le rendu imbriqué (tableaux
     `hidden_devices` indentés comme avant) ; test selftest vérifiant l'ordre
     et l'aller-retour d'une config auto-calibrée.
+
+- [x] **Freeze TUI à la sélection d'une sortie PipeWire** (core `core.625385` :
+  thread principal dans `queryPipeWireSnapshot` → `pw_main_loop_run`, worker
+  de refresh bloqué sur `deviceQueryMutex_`, dernier log
+  `openAudio: closing previous streams`) :
+  - l'énumération PipeWire synchrone pouvait attendre indéfiniment une
+    réponse du serveur (aucun événement reçu, `EnumState` vide dans le core)
+    pendant `App::openAudio()` ;
+  - énumération réécrite en deux phases (`pw_core_sync` initial pour la
+    rafale registry, puis sync après les binds Node/Metadata) et bornée par un
+    timer `spa` de 500 ms (`timed out while enumerating PipeWire devices`) ;
+  - dernier snapshot réussi mis en cache global et utilisé par
+    `PipeWireBackend::openStream()` (y compris le backend de capture) avec
+    fallback requête live bornée : sélectionner un device déjà listé ne fait
+    plus de requête bloquante sur le thread UI ;
+  - `App::openAudio()` ne relance plus `refreshDevices()` sur le thread UI
+    (le worker de rafraîchissement s'en charge) ; en cas d'échec
+    d'énumération la dernière liste valide est conservée ;
+  - validé : timeout réel ~0,52 s sur socket PipeWire muet, lancement TUI
+    PipeWire OK, `make test`, `make test-tsan`, `make test-asan`,
+    `make test-pipewire` verts.

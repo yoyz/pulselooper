@@ -361,6 +361,12 @@ void App::refreshDevices() {
     if (!engine_ || !engine_->backend()) return;
     std::lock_guard<std::recursive_mutex> queryLock(deviceQueryMutex_);
     auto list = collectDevicesLocked();
+    if (list.empty() && !devices_.empty()) {
+        // Enumeration failed/timed out: keep the last good list available so
+        // the TUI stays usable instead of clearing all device choices.
+        debugLog("refreshDevices: keeping previous device list");
+        return;
+    }
     if (list.size() != devices_.size()) {
         logDeviceList(list);
     }
@@ -547,7 +553,10 @@ bool App::openAudio() {
     engine_->stop();
     engine_->close();
     captureReady_ = false;
-    refreshDevices();
+    // Do not perform a blocking PipeWire enumeration here: the selected
+    // device already comes from the current device list, and the PipeWire
+    // backend resolves it from its snapshot cache. The background worker
+    // keeps the list fresh without blocking audio reopen.
 
     double sampleRate = 44100.0;
     const AudioDeviceInfo* outDev =
