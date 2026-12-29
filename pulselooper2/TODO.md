@@ -622,3 +622,14 @@ une data race réelle et plusieurs points de robustesse.
   - validé : timeout réel ~0,52 s sur socket PipeWire muet, lancement TUI
     PipeWire OK, `make test`, `make test-tsan`, `make test-asan`,
     `make test-pipewire` verts.
+
+- [x] **Indicateur visuel d'activité des entrées** (`device_list.hpp/.cpp`) :
+  - sur le device d'entrée actif (F2), petit marqueur `[~]` coloré à côté du
+    nom du device et de chaque paire `Ch x/y` ;
+  - détection sur les peaks par canal : fenêtre glissante 1 s, déclenchement
+    si le niveau varie de ≥ 9 dB (max-min en dB) avec plancher de bruit
+    -75 dBFS, maintien 350 ms pour éviter le clignotement, disparition quand
+    l'entrée redevient stable/silencieuse ;
+  - le marqueur du device agrège tous ses canaux, celui d'une paire reflète
+    ses deux canaux ; mise à jour au rythme de la boucle UI (~20 ms) sans
+    allocation dans le thread audio.

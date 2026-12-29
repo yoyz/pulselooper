@@ -1,6 +1,8 @@
 #include "widgets/device_list.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <curses.h>
 
@@ -20,6 +22,42 @@ void DeviceListWidget::setInputMode(bool input) {
     inputMode_ = input;
     selected_ = 0;
     scroll_ = 0;
+}
+
+void DeviceListWidget::updateInputActivity(
+    std::chrono::steady_clock::time_point now) {
+    const bool captureOpen =
+        engine_.captureStreamOpen() && activeInputId_ != -2;
+    const unsigned int channels =
+        captureOpen
+            ? std::min<unsigned int>(engine_.captureChannelCount(), 64)
+            : 0;
+    if (!captureOpen || activeInputId_ != activityDeviceId_ ||
+        channels != activityChannels_) {
+        for (auto& state : inputActivity_) state.reset();
+        activityDeviceId_ = activeInputId_;
+        activityChannels_ = channels;
+        if (!captureOpen) return;
+    }
+    for (unsigned int ch = 0; ch < channels; ++ch) {
+        const float peak = engine_.inputChannelPeak(ch);
+        const float db =
+            peak > 1.0e-6f ? 20.0f * std::log10(peak) : -120.0f;
+        inputActivity_[ch].update(db, now);
+    }
+}
+
+bool DeviceListWidget::channelActive(unsigned int channel) const {
+    return channel < inputActivity_.size() && inputActivity_[channel].active;
+}
+
+bool DeviceListWidget::anyChannelActive(unsigned int channels) const {
+    const unsigned int count =
+        std::min<unsigned int>(channels, inputActivity_.size());
+    for (unsigned int ch = 0; ch < count; ++ch) {
+        if (inputActivity_[ch].active) return true;
+    }
+    return false;
 }
 
 std::vector<DeviceListWidget::Row> DeviceListWidget::buildRows() const {
@@ -59,6 +97,8 @@ void DeviceListWidget::draw(const Rect& area) {
     const int activeId = inputMode_ ? activeInputId_ : activeOutputId_;
     const unsigned int activeFirst =
         inputMode_ ? activeInputFirst_ : activeOutputFirst_;
+    const auto now = std::chrono::steady_clock::now();
+    updateInputActivity(now);
 
     for (int row = 0; row < area.h && scroll_ + row < static_cast<int>(rows.size());
          ++row) {
@@ -97,16 +137,38 @@ void DeviceListWidget::draw(const Rect& area) {
                 ioTag = "[ARM] ";
             }
         }
+        bool showActivity = false;
+        if (inputMode_ && onActiveDevice) {
+            if (item.isPair) {
+                showActivity = channelActive(item.ch0) ||
+                               channelActive(item.ch1);
+            } else {
+                showActivity = anyChannelActive(dev.inputChannels);
+            }
+        }
         std::string line;
         if (item.isPair) {
             line = prefix + ioTag + "Ch " + std::to_string(item.ch0 + 1) + "/" +
                    std::to_string(item.ch1 + 1);
         } else {
             const char* icon = expanded ? "v " : "> ";
-            line = prefix + ioTag + icon + fitText(dev.displayName, descWidth);
+            int nameWidth = descWidth - (isDefault ? 4 : 0) -
+                            (showActivity ? 4 : 0);
+            if (nameWidth < 4) nameWidth = 4;
+            line = prefix + ioTag + icon +
+                   fitText(dev.displayName, nameWidth);
             if (isDefault) line += " [D]";
         }
         putText(area.y + row, area.x + 2, fitText(line, descWidth + 16), attr);
+        if (showActivity) {
+            const std::string activityTag = " [~]";
+            const int tagX = area.x + 2 + static_cast<int>(line.size());
+            if (tagX + static_cast<int>(activityTag.size()) <=
+                area.x + area.w) {
+                putText(area.y + row, tagX, activityTag,
+                        colorAttr(ColorRole::Accent) | A_BOLD);
+            }
+        }
 
         // Only the active capture/playback device has real metering. For an
         // active multichannel input device, each unfolded stereo pair shows

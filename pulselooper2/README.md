@@ -113,7 +113,11 @@ TUI keys:
   `b` target buffer, `r` arm/finalize recording (in F2 `r` automatically
   activates the selected input channel first). The active input/output
   route is marked with `*` in the list; the target line shows the armed
-  buffer state.
+  buffer state. On the active input device, a colored `[~]` activity marker
+  appears next to the device name and channel pairs when their peak level
+  moves by at least 9 dB over a ~1 s sliding window (with a short 350 ms
+  hold and a -75 dBFS noise floor), and disappears again when the input is
+  stable/silent; per-pair markers show which stereo pair is receiving sound.
 - F3: `j/k` select, `Space/Enter` hide/show device in F1/F2.
 - F4: `j/k` select (row 0 = CLICK/clock metronome), `J/K` reorder buffers,
   `Enter` quantized play/stop, `m/s` mute/solo, `h/l` volume,
