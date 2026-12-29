@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -544,6 +545,62 @@ void testGlobalConfig() {
     CHECK(std::filesystem::exists(std::filesystem::path(dir) / ".pulselooper2"));
     CHECK(!std::filesystem::exists(
         std::filesystem::path(dir) / ".pulselooper2.tmp"));
+    auto readConfigRaw = [&]() {
+        std::ifstream in(std::filesystem::path(dir) / ".pulselooper2");
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    {
+        const std::string raw = readConfigRaw();
+        const auto posAudio = raw.find("\"audio_backend\"");
+        const auto posClockAuto = raw.find("\"clock_comp_auto\"");
+        const auto posClockMs = raw.find("\"clock_comp_ms\"");
+        const auto posVersion = raw.find("\"config_version\"");
+        CHECK(posAudio != std::string::npos);
+        CHECK(posClockAuto != std::string::npos);
+        CHECK(posClockMs != std::string::npos);
+        CHECK(posVersion != std::string::npos);
+        CHECK(posAudio < posClockAuto);
+        CHECK(posClockAuto < posClockMs);
+        CHECK(posClockMs < posVersion);
+        // Nested arrays keep the same pretty-printed JSON layout.
+        CHECK(raw.find("\"hidden_devices\": [\n    3,\n    7\n  ]") !=
+              std::string::npos);
+    }
+    {
+        // Auto-calibration markers must not split the visible auto/ms pair;
+        // they are emitted at the end of the file.
+        pl::GlobalConfig autoCfg;
+        autoCfg.clockCompAuto = true;
+        autoCfg.clockCompAutoValueValid = true;
+        autoCfg.clockCompAutoValueMs = 12.5;
+        autoCfg.clockCompMs = 12.5;
+        autoCfg.latencyCompAuto = true;
+        autoCfg.latencyCompAutoValueValid = true;
+        autoCfg.latencyCompAutoValueMs = 34.5;
+        autoCfg.latencyCompMs = 34.5;
+        CHECK(pl::saveGlobalConfig(autoCfg, error));
+        const std::string raw = readConfigRaw();
+        const auto posClockAuto = raw.find("\"clock_comp_auto\"");
+        const auto posClockMs = raw.find("\"clock_comp_ms\"");
+        const auto posClockMarker = raw.find("\"clock_comp_auto_value_ms\"");
+        const auto posTheme = raw.find("\"theme\"");
+        CHECK(posClockAuto != std::string::npos);
+        CHECK(posClockMs != std::string::npos);
+        CHECK(posClockMarker != std::string::npos);
+        CHECK(posTheme != std::string::npos);
+        CHECK(posClockAuto < posClockMs);
+        CHECK(posClockMs < posClockMarker);
+        CHECK(posTheme < posClockMarker);
+        pl::GlobalConfig autoLoaded;
+        CHECK(pl::loadGlobalConfig(autoLoaded, error));
+        CHECK(autoLoaded.clockCompAuto);
+        CHECK_NEAR(autoLoaded.clockCompAutoValueMs, 12.5, 1e-9);
+        CHECK_NEAR(autoLoaded.latencyCompAutoValueMs, 34.5, 1e-9);
+        // Restore the main fixture for the rest of the test.
+        CHECK(pl::saveGlobalConfig(cfg, error));
+    }
     pl::GlobalConfig loaded;
     CHECK(pl::loadGlobalConfig(loaded, error));
     CHECK(loaded.audioBackend == "pipewire");

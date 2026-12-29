@@ -324,5 +324,11 @@ std::string serialize(const Value& value, int indent) {
     return out;
 }
 
+std::string serializeNested(const Value& value, int indent, int level) {
+    std::string out;
+    serializeValue(value, out, indent, level);
+    return out;
+}
+
 } // namespace json
 } // namespace pl

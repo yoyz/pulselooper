@@ -77,6 +77,9 @@ struct Value {
 
 bool parse(const std::string& text, Value& out, std::string& error);
 std::string serialize(const Value& value, int indent = 2);
+// Serialize a value as it would appear nested at `level` indentation levels
+// (no leading indentation on the first line, no trailing newline).
+std::string serializeNested(const Value& value, int indent, int level);
 
 } // namespace json
 } // namespace pl

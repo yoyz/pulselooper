@@ -259,6 +259,13 @@ pair (`output_device_name/id`, `output_first_channel`, `input_device_name/id`,
 `input_first_channel`), re-resolved by name across backend switches or node
 id changes.
 
+`~/.pulselooper2` is written in a stable, human-editable order (same JSON
+schema/indentation as before): `audio_backend`, then
+`clock_comp_auto`/`clock_comp_ms`, then the remaining settings alphabetically
+(with `latency_comp_auto`/`latency_comp_ms` grouped together). Internal
+`*_comp_auto_value_ms` auto-calibration markers are emitted last so they never
+split a visible `auto`/`ms` pair; loading accepts any key order.
+
 ## Backend contracts
 
 Audio (`AudioBackend`): interleaved `float32`, callback receives an output

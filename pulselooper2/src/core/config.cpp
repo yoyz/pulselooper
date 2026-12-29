@@ -191,57 +191,77 @@ bool loadGlobalConfig(GlobalConfig& config, std::string& error) {
 
 bool saveGlobalConfig(const GlobalConfig& config, std::string& error) {
     error.clear();
-    json::Value root = json::Value::makeObject();
-    root.object["config_version"] =
-        json::Value::makeNumber(kCurrentConfigVersion);
-    root.object["audio_backend"] =
-        json::Value::makeString(config.audioBackend.empty() ? "auto"
-                                                            : config.audioBackend);
-    root.object["interpolation_mode"] = json::Value::makeString(config.interpolationMode);
-    root.object["latency_comp_ms"] = json::Value::makeNumber(config.latencyCompMs);
-    root.object["clock_comp_ms"] = json::Value::makeNumber(config.clockCompMs);
-    root.object["latency_comp_auto"] =
-        json::Value::makeBool(config.latencyCompAuto);
-    root.object["clock_comp_auto"] =
-        json::Value::makeBool(config.clockCompAuto);
-    if (config.latencyCompAuto && config.latencyCompAutoValueValid) {
-        root.object["latency_comp_auto_value_ms"] =
-            json::Value::makeNumber(config.latencyCompAutoValueMs);
-    }
-    if (config.clockCompAuto && config.clockCompAutoValueValid) {
-        root.object["clock_comp_auto_value_ms"] =
-            json::Value::makeNumber(config.clockCompAutoValueMs);
-    }
-    root.object["play_metronome"] = json::Value::makeBool(config.playMetronome);
-    root.object["theme"] = json::Value::makeNumber(config.theme);
-    root.object["frames_per_buffer"] = json::Value::makeNumber(
-        std::max(kMinFramesPerBuffer,
-                 std::min(kMaxFramesPerBuffer, config.framesPerBuffer)));
-    root.object["offset_interp_factor"] =
-        json::Value::makeNumber(config.offsetInterpFactor);
-    root.object["metronome_volume"] =
-        json::Value::makeNumber(config.metronomeVolume);
-    root.object["output_gain"] = json::Value::makeNumber(config.outputGain);
-    root.object["input_gain"] = json::Value::makeNumber(config.inputGain);
-    root.object["output_device_name"] =
-        json::Value::makeString(config.outputDeviceName);
-    root.object["output_device_id"] =
-        json::Value::makeNumber(config.outputDeviceId);
-    root.object["output_first_channel"] =
-        json::Value::makeNumber(config.outputFirstChannel);
-    root.object["input_device_name"] =
-        json::Value::makeString(config.inputDeviceName);
-    root.object["input_device_id"] = json::Value::makeNumber(config.inputDeviceId);
-    root.object["input_first_channel"] =
-        json::Value::makeNumber(config.inputFirstChannel);
+    // Emit a canonical, human-editable layout: clock/latency settings near
+    // the top (auto just before its ms value), remaining settings in stable
+    // alphabetical order, and internal auto-calibration markers at the end
+    // so they never split a visible setting pair.
+    using Field = std::pair<std::string, json::Value>;
+    std::vector<Field> fields;
+    fields.reserve(24);
+    auto add = [&fields](const char* key, json::Value value) {
+        fields.emplace_back(key, std::move(value));
+    };
 
+    add("audio_backend",
+        json::Value::makeString(config.audioBackend.empty()
+                                    ? "auto"
+                                    : config.audioBackend));
+    add("clock_comp_auto", json::Value::makeBool(config.clockCompAuto));
+    add("clock_comp_ms", json::Value::makeNumber(config.clockCompMs));
+    add("config_version", json::Value::makeNumber(kCurrentConfigVersion));
+    add("frames_per_buffer",
+        json::Value::makeNumber(std::max(
+            kMinFramesPerBuffer,
+            std::min(kMaxFramesPerBuffer, config.framesPerBuffer))));
     json::Value hidden = json::Value::makeArray();
     for (int id : config.hiddenDevices) {
         hidden.array.push_back(json::Value::makeNumber(id));
     }
-    root.object["hidden_devices"] = std::move(hidden);
+    add("hidden_devices", std::move(hidden));
+    add("input_device_id", json::Value::makeNumber(config.inputDeviceId));
+    add("input_device_name", json::Value::makeString(config.inputDeviceName));
+    add("input_first_channel",
+        json::Value::makeNumber(config.inputFirstChannel));
+    add("input_gain", json::Value::makeNumber(config.inputGain));
+    add("interpolation_mode",
+        json::Value::makeString(config.interpolationMode));
+    add("latency_comp_auto", json::Value::makeBool(config.latencyCompAuto));
+    add("latency_comp_ms", json::Value::makeNumber(config.latencyCompMs));
+    add("metronome_volume", json::Value::makeNumber(config.metronomeVolume));
+    add("offset_interp_factor",
+        json::Value::makeNumber(config.offsetInterpFactor));
+    add("output_device_id", json::Value::makeNumber(config.outputDeviceId));
+    add("output_device_name",
+        json::Value::makeString(config.outputDeviceName));
+    add("output_first_channel",
+        json::Value::makeNumber(config.outputFirstChannel));
+    add("output_gain", json::Value::makeNumber(config.outputGain));
+    add("play_metronome", json::Value::makeBool(config.playMetronome));
+    add("theme", json::Value::makeNumber(config.theme));
 
-    return writeFileAtomic(globalConfigPath(), json::serialize(root, 2), error);
+    // Internal markers last: they are implementation details used to detect
+    // manual edits while *_comp_auto is true.
+    if (config.clockCompAuto && config.clockCompAutoValueValid) {
+        add("clock_comp_auto_value_ms",
+            json::Value::makeNumber(config.clockCompAutoValueMs));
+    }
+    if (config.latencyCompAuto && config.latencyCompAutoValueValid) {
+        add("latency_comp_auto_value_ms",
+            json::Value::makeNumber(config.latencyCompAutoValueMs));
+    }
+
+    std::string contents = "{\n";
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        contents += "  ";
+        contents += json::serialize(
+            json::Value::makeString(fields[i].first), 0);
+        contents += ": ";
+        contents += json::serializeNested(fields[i].second, 2, 1);
+        if (i + 1 < fields.size()) contents += ",";
+        contents += "\n";
+    }
+    contents += "}\n";
+    return writeFileAtomic(globalConfigPath(), contents, error);
 }
 
 } // namespace pl

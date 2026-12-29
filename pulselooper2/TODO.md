@@ -588,3 +588,16 @@ une data race réelle et plusieurs points de robustesse.
     - `make test`, `make test-tsan`, `make test-asan`, `make test-pipewire`
       verts ; `--list-audio pipewire` / `auto` et persistance CLI vérifiés
       par lancements TUI réels (`audio_backend` écrit dans la config).
+
+- [x] **Ordre canonique du fichier de configuration** (`src/core/config.cpp`,
+  `src/core/json.cpp/.hpp`) :
+  - L'écriture de `~/.pulselooper2` suit désormais un ordre stable et lisible
+    (même schéma JSON, même indentation) : `audio_backend`, puis
+    `clock_comp_auto`/`clock_comp_ms`, puis le reste par ordre alphabétique
+    (`latency_comp_auto`/`latency_comp_ms` regroupés), et les marqueurs
+    internes `*_comp_auto_value_ms` en fin de fichier pour ne pas séparer les
+    paires auto/ms visibles ;
+  - la lecture reste indifférente à l'ordre des clés ;
+  - `json::serializeNested()` conserve le rendu imbriqué (tableaux
+    `hidden_devices` indentés comme avant) ; test selftest vérifiant l'ordre
+    et l'aller-retour d'une config auto-calibrée.
