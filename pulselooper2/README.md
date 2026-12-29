@@ -4,10 +4,13 @@ C++17 rewrite of PulseLooper (v1 lives in `../pulselooper1/`).
 
 The audio and MIDI backends are hidden behind backend-agnostic interfaces
 (`pl::AudioBackend`, `pl::MidiBackend`); the rest of the application must
-never include a vendor header. Two backends are provided as vendored
-single-file libraries:
+never include a vendor header. Available backends:
 
-- **RtAudio** (`third_party/rtaudio/`) for realtime audio I/O
+- **PipeWire** native (system `libpipewire-0.3`, loaded when available) for
+  low-latency Linux audio I/O: sinks, sources, sink monitors and application
+  playback streams (`[APP]`)
+- **RtAudio** (`third_party/rtaudio/`) for portable realtime audio I/O
+  (Pulse/PipeWire-Pulse, JACK, ALSA, and other platforms)
 - **RtMidi** (`third_party/rtmidi/`) for MIDI I/O
 
 ## Layout
@@ -20,9 +23,9 @@ pulselooper2/
     backend/
       audio_backend.hpp        # backend-agnostic audio interface
       midi_backend.hpp         # backend-agnostic MIDI interface
-      backend_factory.hpp/.cpp # selection by name ("rtaudio", "rtmidi", ...)
+      backend_factory.hpp/.cpp # selection by name ("auto", "pipewire", "rtaudio", ...)
+      pipewire_backend.hpp/.cpp # native PipeWire implementation (I/O + [APP] + monitors)
       rtaudio_backend.hpp/.cpp # RtAudio implementation
-      pipewire_app_backend.hpp/.cpp # PipeWire application-stream capture
       rtmidi_backend.hpp/.cpp  # RtMidi implementation
     core/
       looper_types.hpp         # LoopBuffer, Pattern, BufferState
@@ -47,6 +50,7 @@ pulselooper2/
         text_input.hpp/.cpp    # generic modal text input
   tests/
     selftest.cpp               # offline engine checks (make test)
+    pipewire_integration.cpp   # real PipeWire loopback/[APP]/channel checks
   third_party/
     rtaudio/{RtAudio.h,RtAudio.cpp,LICENSE,ORIGIN.md}
     rtmidi/{RtMidi.h,RtMidi.cpp,LICENSE,ORIGIN.md}
@@ -67,19 +71,36 @@ make
 make test       # offline engine selftest, no audio hardware needed
 make test-tsan  # selftest + instrumentation of core and backend wrappers
 make test-asan  # selftest under AddressSanitizer + UBSan (core + backends)
+make test-pipewire  # real PipeWire loopback/[APP]/channel integration checks
 ```
+
+`libpipewire-0.3-dev` is optional at build time: when present the native
+`pipewire` backend is compiled in and preferred by `auto`; otherwise the
+program still builds and uses RtAudio. `make test-pipewire` skips cleanly
+when no PipeWire server/devices are available.
 
 ## Usage
 
 ```bash
-./build/pulselooper2                                  # TUI, /tmp/pulselooper2, rtaudio
+./build/pulselooper2                                  # TUI, /tmp/pulselooper2, backend from config (auto)
+./build/pulselooper2 --backend pipewire               # switch + persist backend in ~/.pulselooper2
+./build/pulselooper2 --backend rtaudio /path/session  # explicit backend + workspace
+./build/pulselooper2 /path/session pipewire           # legacy positional [workspace] [backend]
 ./build/pulselooper2 --tui /path/session rtaudio:pulse
 ./build/pulselooper2 --list-backends
-./build/pulselooper2 --list-audio rtaudio
+./build/pulselooper2 --list-audio pipewire
+./build/pulselooper2 --list-audio auto
 ./build/pulselooper2 --list-audio rtaudio:pulse
 ./build/pulselooper2 --list-midi rtmidi
-./build/pulselooper2 --tone rtaudio 1
+./build/pulselooper2 --tone pipewire 1
 ```
+
+The TUI backend is saved in `audio_backend` in `~/.pulselooper2` when an
+explicit backend argument is given; subsequent launches without a backend
+argument reuse it. With no value (or `auto`), PulseLooper probes the native
+`pipewire` backend first and falls back to the RtAudio auto-selection chain
+(`pulse` → `pipe` → `jack` → `alsa`). Diagnostic commands (`--list-audio`,
+`--tone`) do not modify the config.
 
 TUI keys:
 - Global: `1-4`/`F1-F4` tabs, `+/-` BPM (±1.00), `,`/`.` fine BPM
@@ -129,11 +150,28 @@ and config are written atomically via `*.tmp` + `rename`.
 
 ## Capturing other applications (PipeWire)
 
-In addition to physical inputs and sink monitors (`<sink> (monitor)`), F2
-lists PipeWire application playback streams (`Stream/Output/Audio`) as
-`[APP] App: <application> - <stream>` entries. Select one and press `*`/`u`
-to capture it directly from its PipeWire output node (no rerouting/moving of
-the app stream, no virtual sink needed), then record as usual with `r`.
+The native `pipewire` backend lists, in F1/F2:
+- `Audio/Sink` nodes as outputs (`[OUT]`),
+- `Audio/Source` nodes as inputs (`[IN ]`),
+- sink monitor ports as `<sink> (monitor)` inputs,
+- application playback streams (`Stream/Output/Audio`) as
+  `[APP] App: <application> - <stream>` inputs.
+
+Select an `[APP]` entry and press `*`/`u` to capture it directly from its
+PipeWire output node (no rerouting/moving of the app stream, no virtual sink
+needed), then record as usual with `r`. With an RtAudio backend, the same
+`[APP]` list is appended automatically via the `pipewire-app` alias backend.
+
+Multichannel sinks/sources expose every stereo pair in the unfolded device
+list; both output and input channel offsets (`output_first_channel` /
+`input_first_channel`) are supported and persisted. For multichannel I/O the
+backend keeps the full device channel layout linked and maps the selected
+pair in the realtime callback, so offsets work without relying on partial
+channel-position links. Streams with AUX channel positions are opened
+unpositioned (PipeWire's converter drops AUX channels when explicit
+positions are sent); standard layouts keep their explicit positions.
+Application streams (`[APP]`) are also listed in the `pipewire-app` backend
+alias (applications-only mode for compatibility).
 
 ## MIDI synchronization
 
@@ -169,16 +207,20 @@ Press `M` to open the MIDI sync menu (RtMidi backend):
 
 ## Global configuration
 
-Settings are persisted atomically in `~/.pulselooper2` (JSON): interpolation
-mode (`lofi`/`smooth`; `smooth` uses 4-point cubic Hermite resampling and
-`lofi` automatically switches to cubic within ±1% of unity playback ratio so
-MIDI-slave BPM micro-offsets do not cause nearest-neighbour distortion),
-input latency and clock compensation (with
+Settings are persisted atomically in `~/.pulselooper2` (JSON): selected
+audio backend (`audio_backend`: `auto`, `pipewire`, `rtaudio`, ...),
+interpolation mode (`lofi`/`smooth`; `smooth` uses 4-point cubic Hermite
+resampling and `lofi` automatically switches to cubic within ±1% of unity
+playback ratio so MIDI-slave BPM micro-offsets do not cause
+nearest-neighbour distortion), input latency and clock compensation (with
 `latency_comp_auto`/`clock_comp_auto` auto-calibration flags, computed from
-backend stream latency on each stream open), metronome state/volume, hidden
-devices, UI theme, frames/buffer (64–4096 frames; powers of two selectable in
-the options menu), offset interpolation factor, input/output gain and the
-last activated input node. Pressing Left/Right on a compensation option
+backend stream latency and refreshed live while streaming — including PipeWire
+graph delay updates), metronome state/volume, hidden devices, UI theme,
+frames/buffer (64–4096 frames; powers of two selectable in the options menu,
+requested as PipeWire node latency), offset interpolation factor,
+input/output gain and the last activated output/input nodes and channel pairs
+(`output_device_name/id`, `output_first_channel`, `input_device_name/id`,
+`input_first_channel`). Pressing Left/Right on a compensation option
 switches it to manual and every option change is saved immediately. A manual
 value edited directly in the JSON while `*_comp_auto` remains `true` is
 detected (via `*_comp_auto_value_ms`) and preserved as manual instead of
@@ -188,20 +230,34 @@ click relative to the transport (to compensate audio output latency, e.g.
 tens of ms with USB/PulseAudio); negative delays it. The workspace gets the
 v1-style `README.md` with raw buffer playback/conversion commands.
 
-Audio backend specs: `rtaudio` (auto-selected API), `rtaudio:alsa`,
-`rtaudio:pulse`, `rtaudio:jack`, `rtaudio:pipe` (only compiled-in APIs),
-`pipewire-app` (application stream capture, used automatically for `[APP]`
-devices). MIDI backend spec: `rtmidi`.
+Audio backend specs: `auto` (native PipeWire then RtAudio), `pipewire`
+(native unified I/O + monitors + `[APP]`), `pipewire-app` (applications-only
+alias), `rtaudio` (auto-selected API), `rtaudio:alsa`, `rtaudio:pulse`,
+`rtaudio:jack`, `rtaudio:pipe` (only compiled-in APIs). MIDI backend spec:
+`rtmidi`.
 
-`rtaudio` auto-selection prefers `pulse` (PulseAudio or PipeWire-Pulse),
-then `pipe` (native PipeWire), `jack`, `alsa`. In the vendored RtAudio the
-native `pipe` backend is less complete than `pulse`: it only lists nodes
-attached to PipeWire devices (not virtual sinks/sources such as monitors),
-reports `SPA_AUDIO_MAX_CHANNELS` for every device and ignores channel
-offsets. On a PipeWire desktop, `rtaudio:pulse` goes through PipeWire-Pulse
-and exposes the same devices as `pulsemixer` (including multichannel
-interfaces via the channel-map patch). `rtaudio:pipe` remains available for
-explicit testing.
+Native `pipewire` uses `pw_stream` directly with separate one-direction
+streams (matching the engine's separate output/capture streams). `frames_per_buffer`
+is passed as `node.latency` and the graph quantum is honoured by PipeWire
+when other streams allow it; the actual callback frame count can vary and is
+exposed through `bufferFrames()`. Stream latency is measured live from
+`pw_stream_get_time_n()` (`delay` + resampler/queue frames) and fed into the
+engine's auto compensation, which refreshes as soon as the stream starts and
+whenever the graph delay changes (`engine.latency.refresh` log line). This is
+significantly more accurate than RtAudio/Pulse where `getStreamLatency()`
+is often 0 and we only had a one-buffer fallback.
+
+`pipewire` requires a running PipeWire server. If it is absent or has no
+devices, `auto` falls back to RtAudio; an explicit `--backend pipewire`
+reports the connection error. On a PipeWire desktop `rtaudio:pulse` goes
+through PipeWire-Pulse; in the vendored RtAudio the native `pipe` API is
+less complete (only nodes attached to PipeWire devices, no virtual nodes, no
+channel offsets), so prefer `pipewire` for native access.
+
+The global config also persists the last output/input device and channel
+pair (`output_device_name/id`, `output_first_channel`, `input_device_name/id`,
+`input_first_channel`), re-resolved by name across backend switches or node
+id changes.
 
 ## Backend contracts
 
@@ -211,11 +267,13 @@ the realtime audio thread and must not allocate or block. Backends expose
 the negotiated sample rate/buffer/channel count, stream latency estimates and
 `detachCallback()` (it disables the callback and waits for any in-flight
 invocation, which makes the asynchronous Pulse input teardown safe). The
-PipeWire capture backend publishes the exact format used by each callback
+native PipeWire backend publishes the exact format used by each callback
 (`callbackChannels`/`callbackRate`) so asynchronous format renegotiation can
-never desynchronise the engine's stride/timestamps.
-`LooperEngine::process()` adds into the pre-zeroed buffer and never zeroes it
-again.
+never desynchronise the engine's stride/timestamps, and reports live graph
+latency from `pw_stream_get_time_n()`. Multichannel channel-pair selection is
+performed inside the realtime callback for output (scatter) and capture
+(pack) without allocating. `LooperEngine::process()` adds into the
+pre-zeroed buffer and never zeroes it again.
 
 MIDI (`MidiBackend`): raw message bytes delivered to a callback (timing
 clock and active sensing are kept, SysEx is ignored), plus port listing and

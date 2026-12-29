@@ -16,6 +16,10 @@ namespace pl {
 std::vector<std::string> availableAudioBackends();
 std::vector<std::string> availableMidiBackends();
 bool isApplicationStreamDeviceId(int id);
+// True when the backend's own device list already includes PipeWire
+// application playback streams ([APP]); the UI must not append a second
+// pipewire-app pass in that case.
+bool audioBackendHandlesApplicationStreams(const std::string& spec);
 
 std::unique_ptr<AudioBackend> createAudioBackend(const std::string& spec,
                                                  std::string& error);

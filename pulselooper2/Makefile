@@ -57,7 +57,7 @@ TARGET    := $(BUILD_DIR)/pulselooper2
 BACKEND_OBJS := $(BUILD_DIR)/backend_factory.o \
                 $(BUILD_DIR)/rtaudio_backend.o \
                 $(BUILD_DIR)/rtmidi_backend.o \
-                $(BUILD_DIR)/pipewire_app_backend.o
+                $(BUILD_DIR)/pipewire_backend.o
 
 CORE_SRCS := src/core/tempo_clock.cpp \
              src/core/looper_engine.cpp \
@@ -104,13 +104,21 @@ $(BUILD_DIR)/selftest: tests/selftest.cpp $(CORE_OBJS)
 test: $(BUILD_DIR)/selftest
 	./$(BUILD_DIR)/selftest
 
+# Optional real PipeWire integration checks (skips cleanly without a server):
+#   make test-pipewire
+$(BUILD_DIR)/pipewire_integration: tests/pipewire_integration.cpp $(CORE_OBJS) $(BUILD_DIR)/pipewire_backend.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(AUDIO_CFLAGS) tests/pipewire_integration.cpp $(CORE_OBJS) $(BUILD_DIR)/pipewire_backend.o -o $@ $(LDFLAGS) $(AUDIO_LIBS)
+
+test-pipewire: $(BUILD_DIR)/pipewire_integration
+	./$(BUILD_DIR)/pipewire_integration
+
 # Sanitizer runs of the self-test (compile core and backend sources directly
 # so every project translation unit, including RtAudio/PipeWire wrappers, is
 # instrumented; vendored RtAudio/RtMidi objects are linked in as usual).
 BACKEND_SRCS := src/backend/backend_factory.cpp \
                 src/backend/rtaudio_backend.cpp \
                 src/backend/rtmidi_backend.cpp \
-                src/backend/pipewire_app_backend.cpp
+                src/backend/pipewire_backend.cpp
 
 SAN_FLAGS := -fno-omit-frame-pointer -O1 -g
 $(BUILD_DIR)/selftest-tsan: tests/selftest.cpp $(CORE_SRCS) $(BACKEND_SRCS) $(BUILD_DIR)/RtAudio.o $(BUILD_DIR)/RtMidi.o
@@ -163,4 +171,4 @@ clean:
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 
-.PHONY: all test test-tsan test-asan clean
+.PHONY: all test test-tsan test-asan test-pipewire clean

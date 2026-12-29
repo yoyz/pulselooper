@@ -1428,6 +1428,71 @@ std::shared_ptr<const std::vector<float>> LooperEngine::buildMetronomeData(
 }
 
 void LooperEngine::syncControlState() {
+    // Refresh auto latency calibration from live backends. PipeWire (and
+    // other graph-based servers) only knows the real stream latency after the
+    // stream is streaming, and it can change with the graph quantum/topology.
+    if (backend_ && streamOpen_.load(std::memory_order_acquire)) {
+        bool changed = false;
+        const double oldOut =
+            measuredOutputLatencyMs_.load(std::memory_order_acquire);
+        const double newOut = backend_->outputLatencyMs();
+        if (std::isfinite(newOut) && std::abs(newOut - oldOut) > 0.05) {
+            measuredOutputLatencyMs_.store(newOut, std::memory_order_release);
+            changed = true;
+            if (clockCompAuto_.load(std::memory_order_acquire)) {
+                const double clamped =
+                    std::max(-500.0, std::min(500.0, newOut));
+                if (std::abs(clamped -
+                             clockCompMs_.load(std::memory_order_acquire)) >
+                    0.05) {
+                    clockCompMs_.store(clamped, std::memory_order_release);
+                }
+            }
+        }
+        double newIn = measuredInputLatencyMs_.load(std::memory_order_acquire);
+        if (captureBackend_ &&
+            captureStreamOpen_.load(std::memory_order_acquire)) {
+            const double liveIn = captureBackend_->inputLatencyMs();
+            if (std::isfinite(liveIn)) newIn = liveIn;
+        } else {
+            newIn = 0.0;
+        }
+        if (std::abs(newIn -
+                     measuredInputLatencyMs_.load(std::memory_order_acquire)) >
+            0.05) {
+            measuredInputLatencyMs_.store(newIn, std::memory_order_release);
+            changed = true;
+        }
+        if (changed) {
+            if (latencyCompAuto_.load(std::memory_order_acquire)) {
+                const double total =
+                    measuredOutputLatencyMs_.load(std::memory_order_acquire) +
+                    measuredInputLatencyMs_.load(std::memory_order_acquire);
+                const double clamped = clampLatencyMs(total);
+                if (std::abs(clamped -
+                             latencyCompMs_.load(std::memory_order_acquire)) >
+                    0.05) {
+                    latencyCompMs_.store(clamped, std::memory_order_release);
+                }
+            }
+            lastStreamConfig_.latencyCompMs =
+                latencyCompMs_.load(std::memory_order_acquire);
+            lastCaptureConfig_.latencyCompMs =
+                latencyCompMs_.load(std::memory_order_acquire);
+            char line[220];
+            std::snprintf(
+                line, sizeof(line),
+                "engine.latency.refresh: output=%.2fms input=%.2fms -> "
+                "clockComp=%.2fms(auto=%d) latencyComp=%.2fms(auto=%d)",
+                measuredOutputLatencyMs_.load(std::memory_order_acquire),
+                measuredInputLatencyMs_.load(std::memory_order_acquire),
+                clockCompMs_.load(std::memory_order_acquire),
+                clockCompAuto_.load(std::memory_order_acquire) ? 1 : 0,
+                latencyCompMs_.load(std::memory_order_acquire),
+                latencyCompAuto_.load(std::memory_order_acquire) ? 1 : 0);
+            debugLog(line);
+        }
+    }
     const double bpm = clock_.bpm();
     const int beats = clock_.beatsPerMeasure();
     const unsigned int sr = clock_.sampleRate();

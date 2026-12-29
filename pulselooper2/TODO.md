@@ -536,3 +536,55 @@ une data race réelle et plusieurs points de robustesse.
     20.849 ms) ; un client externe envoyant Start/Clock/Stop sur
     `PulseLooper Clock In` pilote bien le transport (playing, BPM 119.98,
     beat 1.167) puis le stoppe.
+
+- [x] **Backend PipeWire natif complet + sélection persistante**
+  (`src/backend/pipewire_backend.cpp/.hpp`, `backend_factory.cpp`,
+  `main.cpp`, `ui/app.cpp`, `core/config.cpp/.hpp`, `core/looper_engine.cpp`) :
+  - Remplacement de `pipewire-app` par un backend natif unique `pipewire`
+    (alias `pipewire-app` conservé en mode « applications seulement ») :
+    - sortie `Audio/Sink`, entrée `Audio/Source`, monitors de sinks
+      (`<sink> (monitor)`), flux applicatifs `Stream/Output/Audio` (`[APP]`)
+      dans une seule liste de devices ;
+    - `pw_stream` avec `PW_STREAM_FLAG_RT_PROCESS`, `PW_KEY_NODE_LATENCY`
+      issu de `frames_per_buffer`, `target.object` par nom de nœud,
+      `stream.capture.sink=true` pour les monitors ;
+    - suppression de l'ancien `PipeWireAppBackend` et de sa duplication de
+      liste dans `App::collectDevicesLocked()`.
+  - Sélection de paires de canaux en entrée **et** en sortie :
+    - sortie multicanale : flux pleine largeur du device + scatter temps
+      réel de la paire stéréo dans `outputFirstChannel` (préalloué, chunké,
+      zéro allocation dans le callback) ;
+    - entrée : capture pleine largeur + `inputPack` temps réel pour les
+      demandes de sous-ensemble (`inputFirstChannel` / paire de secours) ;
+    - persistance de `output_device_name/id/first_channel` en plus de
+      l'entrée dans `~/.pulselooper2`, résolution par nom puis id.
+  - Latence :
+    - `pw_stream_get_time_n()` fournit `delay` + `queued`/`buffered`
+      (correction de l'ancienne conversion `rate` erronée) ;
+    - `LooperEngine::syncControlState()` rafraîchit en continu la
+      compensation auto (`measuredOutputLatencyMs_` / `measuredInputLatencyMs_`
+      → `clockCompMs_` / `latencyCompMs_`) quand la latence réelle du graphe
+      devient connue ou change, sans écraser un réglage manuel.
+  - Backend sélectionnable par CLI et persisté :
+    - `--backend <spec>`, syntaxe historique `[workspace] [backend]`,
+      `--tui [workspace] [backend]` ;
+    - la valeur CLI est écrite dans `audio_backend` de `~/.pulselooper2`
+      après validation ; sans argument, la config est réutilisée ;
+    - nouveau défaut `auto` : sonde `pipewire` natif en premier puis chaîne
+      RtAudio (`pulse` → `pipe` → `jack` → `alsa`).
+  - Piège PipeWire identifié et contourné : les positions explicites
+    contenant des canaux `AUX*` (ex. `FL,FR,AUX0...`) traversent mal
+    l'adaptateur de stream (seuls FL/FR arrivent). Les flux avec positions
+    AUX sont donc ouverts non positionnés (liens par ordre de ports, testé
+    8 canaux) ; les layouts standards (7.1) gardent leurs positions.
+  - Tests :
+    - selftest : config backend/output/input channel pair, rafraîchissement
+      auto de latence en direct, préservation du manuel ;
+    - nouvelle cible `make test-pipewire` (`tests/pipewire_integration.cpp`)
+      validée sur PipeWire réel (sink 8 canaux) : loopback sortie→monitor,
+      sélection paire canaux 3/4, capture sous-ensemble 2 canaux, capture
+      d'un flux `[APP]` généré par un `pw_stream` de test, alias
+      `pipewire-app` filtré, latences/quantum exposés ;
+    - `make test`, `make test-tsan`, `make test-asan`, `make test-pipewire`
+      verts ; `--list-audio pipewire` / `auto` et persistance CLI vérifiés
+      par lancements TUI réels (`audio_backend` écrit dans la config).

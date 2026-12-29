@@ -518,6 +518,7 @@ void testGlobalConfig() {
     setenv("HOME", dir.c_str(), 1);
 
     pl::GlobalConfig cfg;
+    cfg.audioBackend = "pipewire";
     cfg.interpolationMode = "smooth";
     cfg.latencyCompMs = 75.0;
     cfg.clockCompMs = -12.0;
@@ -530,6 +531,9 @@ void testGlobalConfig() {
     cfg.metronomeVolume = 0.8f;
     cfg.outputGain = 1.1f;
     cfg.inputGain = 0.9f;
+    cfg.outputDeviceName = "Dummy Output";
+    cfg.outputDeviceId = 40;
+    cfg.outputFirstChannel = 2;
     cfg.inputDeviceName = "UMC1820";
     cfg.inputDeviceId = 130;
     cfg.inputFirstChannel = 4;
@@ -542,6 +546,7 @@ void testGlobalConfig() {
         std::filesystem::path(dir) / ".pulselooper2.tmp"));
     pl::GlobalConfig loaded;
     CHECK(pl::loadGlobalConfig(loaded, error));
+    CHECK(loaded.audioBackend == "pipewire");
     CHECK(loaded.interpolationMode == "smooth");
     CHECK_NEAR(loaded.latencyCompMs, 75.0, 1e-9);
     CHECK_NEAR(loaded.clockCompMs, -12.0, 1e-9);
@@ -554,6 +559,9 @@ void testGlobalConfig() {
     CHECK_NEAR(loaded.metronomeVolume, 0.8f, 1e-6f);
     CHECK_NEAR(loaded.outputGain, 1.1f, 1e-6f);
     CHECK_NEAR(loaded.inputGain, 0.9f, 1e-6f);
+    CHECK(loaded.outputDeviceName == "Dummy Output");
+    CHECK(loaded.outputDeviceId == 40);
+    CHECK(loaded.outputFirstChannel == 2);
     CHECK(loaded.inputDeviceName == "UMC1820");
     CHECK(loaded.inputDeviceId == 130);
     CHECK(loaded.inputFirstChannel == 4);
@@ -578,6 +586,7 @@ void testGlobalConfig() {
     }
     pl::GlobalConfig edited;
     CHECK(pl::loadGlobalConfig(edited, error));
+    CHECK(edited.audioBackend == "auto");
     CHECK_NEAR(edited.clockCompMs, 42.0, 1e-9);
     CHECK(!edited.clockCompAuto);
     CHECK(edited.framesPerBuffer == 128);
@@ -778,6 +787,51 @@ public:
     std::vector<pl::MidiMessage> sent;
     std::vector<std::chrono::steady_clock::time_point> sentAt;
 };
+
+void testAutoLatencyRefresh() {
+    auto outBackend = std::make_unique<FakeAudioBackend>();
+    FakeAudioBackend* outRaw = outBackend.get();
+    outRaw->outputLatencyMsValue = 12.0;
+    pl::LooperEngine engine(std::move(outBackend));
+    engine.clock().setSampleRate(48000);
+    engine.clock().setBpm(120.0);
+
+    pl::EngineStreamConfig outCfg;
+    outCfg.outputChannels = 2;
+    outCfg.inputChannels = 0;
+    outCfg.sampleRate = 48000;
+    outCfg.bufferFrames = 256;
+    std::string error;
+    CHECK(engine.openStream(outCfg, error));
+    CHECK_NEAR(engine.clockCompMs(), 12.0, 1e-6);
+    CHECK_NEAR(engine.latencyCompMs(), 12.0, 1e-6);
+
+    auto capBackend = std::make_unique<FakeAudioBackend>();
+    FakeAudioBackend* capRaw = capBackend.get();
+    capRaw->inputLatencyMsValue = 4.0;
+    pl::CaptureStreamConfig capCfg;
+    capCfg.inputChannels = 2;
+    capCfg.sampleRate = 48000;
+    capCfg.bufferFrames = 256;
+    CHECK(engine.openCaptureStream(std::move(capBackend), capCfg, error));
+    CHECK_NEAR(engine.latencyCompMs(), 16.0, 1e-6);
+
+    // Live stream latency becomes known after streaming starts (PipeWire
+    // graph delay) and must keep auto compensation in sync.
+    outRaw->outputLatencyMsValue = 21.5;
+    capRaw->inputLatencyMsValue = 6.5;
+    engine.syncControlState();
+    CHECK_NEAR(engine.clockCompMs(), 21.5, 1e-6);
+    CHECK_NEAR(engine.latencyCompMs(), 28.0, 1e-6);
+
+    // A manual clock compensation must not be overwritten by auto refresh.
+    engine.setClockCompAuto(false);
+    engine.setClockCompMs(3.0);
+    outRaw->outputLatencyMsValue = 33.0;
+    engine.syncControlState();
+    CHECK_NEAR(engine.clockCompMs(), 3.0, 1e-6);
+    CHECK_NEAR(engine.latencyCompMs(), 39.5, 1e-6);
+}
 
 void testMidiSync() {
     // Slave: start/stop follow incoming real-time messages.
@@ -1475,6 +1529,7 @@ int main() {
     testExportWav();
     testGlobalConfig();
     testSeparateCaptureStream();
+    testAutoLatencyRefresh();
     testMidiSync();
     testClockMultipleDownbeatsAndCoherence();
     testMeterBoundsAndChannelPairClamp();

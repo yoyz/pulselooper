@@ -42,6 +42,7 @@ private:
     void stopDeviceRefreshWorker();
     void applyPendingDevices();
     std::vector<AudioDeviceInfo> collectDevicesLocked();
+    void resolveStoredOutputDevice();
     void resolveStoredInputDevice();
     bool openAudio();
     bool openCapture(double sampleRate, std::string& error);

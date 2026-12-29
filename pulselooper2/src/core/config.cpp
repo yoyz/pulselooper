@@ -71,6 +71,9 @@ bool loadGlobalConfig(GlobalConfig& config, std::string& error) {
         error = "invalid global config: " + parseError;
         return false;
     }
+    config.audioBackend =
+        root.getString("audio_backend", config.audioBackend);
+    if (config.audioBackend.empty()) config.audioBackend = "auto";
     config.interpolationMode =
         root.getString("interpolation_mode", config.interpolationMode);
     const int loadedVersion = root.getInt("config_version", 0);
@@ -158,12 +161,19 @@ bool loadGlobalConfig(GlobalConfig& config, std::string& error) {
         root.getNumber("output_gain", config.outputGain));
     config.inputGain = static_cast<float>(
         root.getNumber("input_gain", config.inputGain));
+    config.outputDeviceName =
+        root.getString("output_device_name", config.outputDeviceName);
+    config.outputDeviceId =
+        root.getInt("output_device_id", config.outputDeviceId);
+    config.outputFirstChannel = static_cast<unsigned int>(
+        std::max(0, root.getInt("output_first_channel",
+                                static_cast<int>(config.outputFirstChannel))));
     config.inputDeviceName =
         root.getString("input_device_name", config.inputDeviceName);
     config.inputDeviceId = root.getInt("input_device_id", config.inputDeviceId);
     config.inputFirstChannel = static_cast<unsigned int>(
-        root.getInt("input_first_channel",
-                    static_cast<int>(config.inputFirstChannel)));
+        std::max(0, root.getInt("input_first_channel",
+                                static_cast<int>(config.inputFirstChannel))));
 
     config.hiddenDevices.clear();
     if (const json::Value* hidden = root.get("hidden_devices")) {
@@ -184,6 +194,9 @@ bool saveGlobalConfig(const GlobalConfig& config, std::string& error) {
     json::Value root = json::Value::makeObject();
     root.object["config_version"] =
         json::Value::makeNumber(kCurrentConfigVersion);
+    root.object["audio_backend"] =
+        json::Value::makeString(config.audioBackend.empty() ? "auto"
+                                                            : config.audioBackend);
     root.object["interpolation_mode"] = json::Value::makeString(config.interpolationMode);
     root.object["latency_comp_ms"] = json::Value::makeNumber(config.latencyCompMs);
     root.object["clock_comp_ms"] = json::Value::makeNumber(config.clockCompMs);
@@ -210,6 +223,12 @@ bool saveGlobalConfig(const GlobalConfig& config, std::string& error) {
         json::Value::makeNumber(config.metronomeVolume);
     root.object["output_gain"] = json::Value::makeNumber(config.outputGain);
     root.object["input_gain"] = json::Value::makeNumber(config.inputGain);
+    root.object["output_device_name"] =
+        json::Value::makeString(config.outputDeviceName);
+    root.object["output_device_id"] =
+        json::Value::makeNumber(config.outputDeviceId);
+    root.object["output_first_channel"] =
+        json::Value::makeNumber(config.outputFirstChannel);
     root.object["input_device_name"] =
         json::Value::makeString(config.inputDeviceName);
     root.object["input_device_id"] = json::Value::makeNumber(config.inputDeviceId);

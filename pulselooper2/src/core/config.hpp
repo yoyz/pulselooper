@@ -10,6 +10,10 @@ inline constexpr unsigned int kMinFramesPerBuffer = 64;
 inline constexpr unsigned int kMaxFramesPerBuffer = 4096;
 
 struct GlobalConfig {
+    // Audio backend selected for the TUI: "auto", "pipewire",
+    // "pipewire-app", "rtaudio", "rtaudio:pulse", ... Explicit CLI backends
+    // are persisted here so the next launch without an argument reuses them.
+    std::string audioBackend = "auto";
     std::string interpolationMode = "lofi"; // "lofi" or "smooth"
     double latencyCompMs = kDefaultLatencyCompMs;
     double clockCompMs = 0.0;
@@ -33,8 +37,12 @@ struct GlobalConfig {
     float metronomeVolume = 0.5f;
     float outputGain = 1.0f;
     float inputGain = 1.0f;
-    // Last activated capture node (F2 "*"/"u"): device name is used to
-    // re-resolve the backend id across launches, fallback to stored id.
+    // Last activated output/input route (F1/F2 "*"/"u"): device names are
+    // used to re-resolve backend ids across launches (and across backends),
+    // with the stored id as fallback.
+    std::string outputDeviceName;
+    int outputDeviceId = -1;
+    unsigned int outputFirstChannel = 0;
     std::string inputDeviceName;
     int inputDeviceId = -1;
     unsigned int inputFirstChannel = 0;

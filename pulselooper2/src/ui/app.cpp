@@ -142,9 +142,12 @@ App::App(std::string workspaceDir, std::string backendSpec,
     engine_->setOffsetInterpFactor(config_.offsetInterpFactor);
     engine_->setOutputGain(config_.outputGain);
     engine_->setInputGain(config_.inputGain);
+    outputDeviceId_ = config_.outputDeviceId;
+    outputFirstChannel_ = config_.outputFirstChannel;
     inputDeviceId_ = config_.inputDeviceId;
     inputFirstChannel_ = config_.inputFirstChannel;
-    debugLog("Config loaded: interp=" + config_.interpolationMode +
+    debugLog("Config loaded: backend=" + config_.audioBackend +
+             " interp=" + config_.interpolationMode +
              " latMs=" + std::to_string(config_.latencyCompMs) +
              " latAuto=" + (config_.latencyCompAuto ? "1" : "0") +
              " clockMs=" + std::to_string(config_.clockCompMs) +
@@ -209,8 +212,56 @@ App::App(std::string workspaceDir, std::string backendSpec,
     }
 
     refreshDevices();
+    resolveStoredOutputDevice();
     resolveStoredInputDevice();
     openAudio();
+}
+
+void App::resolveStoredOutputDevice() {
+    if (config_.outputDeviceName.empty() && config_.outputDeviceId < 0) return;
+    const AudioDeviceInfo* found = nullptr;
+    if (!config_.outputDeviceName.empty()) {
+        for (const auto& d : devices_) {
+            if (d.outputChannels > 0 &&
+                d.displayName == config_.outputDeviceName) {
+                found = &d;
+                break;
+            }
+        }
+    }
+    if (!found && !config_.outputDeviceName.empty()) {
+        for (const auto& d : devices_) {
+            if (d.outputChannels > 0 &&
+                (d.displayName.rfind(config_.outputDeviceName, 0) == 0 ||
+                 config_.outputDeviceName.rfind(d.displayName, 0) == 0)) {
+                found = &d;
+                break;
+            }
+        }
+    }
+    if (!found && config_.outputDeviceId >= 0) {
+        for (const auto& d : devices_) {
+            if (d.outputChannels > 0 && d.id == config_.outputDeviceId) {
+                found = &d;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        debugLog("Stored output device '" + config_.outputDeviceName +
+                 "' (id " + std::to_string(config_.outputDeviceId) +
+                 ") not found, falling back to default output");
+        outputDeviceId_ = kDefaultDevice;
+        outputFirstChannel_ = 0;
+        return;
+    }
+    outputDeviceId_ = found->id;
+    if (outputFirstChannel_ >= found->outputChannels) {
+        outputFirstChannel_ = 0;
+    }
+    debugLog("Stored output node restored: " + found->displayName +
+             " id=" + std::to_string(found->id) +
+             " firstCh=" + std::to_string(outputFirstChannel_));
 }
 
 void App::resolveStoredInputDevice() {
@@ -289,14 +340,18 @@ std::vector<AudioDeviceInfo> App::collectDevicesLocked() {
         debugLog("refreshDevices error: " + error);
         return list;
     }
-    // Append PipeWire application playback streams as capture devices.
-    std::string appErr;
-    auto appBackend = createAudioBackend("pipewire-app", appErr);
-    if (appBackend) {
-        auto appStreams = appBackend->listDevices(appErr);
-        for (auto& streamDev : appStreams) {
-            streamDev.isApplicationStream = true;
-            list.push_back(std::move(streamDev));
+    // Append PipeWire application playback streams as capture devices when
+    // the selected backend does not list them itself (native `pipewire` is
+    // unified and already includes [APP] entries).
+    if (!audioBackendHandlesApplicationStreams(backendSpec_)) {
+        std::string appErr;
+        auto appBackend = createAudioBackend("pipewire-app", appErr);
+        if (appBackend) {
+            auto appStreams = appBackend->listDevices(appErr);
+            for (auto& streamDev : appStreams) {
+                streamDev.isApplicationStream = true;
+                list.push_back(std::move(streamDev));
+            }
         }
     }
     return list;
@@ -371,9 +426,12 @@ bool App::openCapture(double sampleRate, std::string& capErr) {
         captureReady_ = false;
         std::string backendErr;
         const bool appStream = isApplicationStreamDeviceId(inputDeviceId_);
-        auto captureBackend =
-            createAudioBackend(appStream ? "pipewire-app" : backendSpec_,
-                               backendErr);
+        const std::string captureSpec =
+            appStream ? (audioBackendHandlesApplicationStreams(backendSpec_)
+                             ? backendSpec_
+                             : std::string("pipewire-app"))
+                      : backendSpec_;
+        auto captureBackend = createAudioBackend(captureSpec, backendErr);
         if (!captureBackend) {
             capErr = backendErr;
             return false;
@@ -1036,7 +1094,7 @@ void App::useSelectedDevice() {
         openCaptureOnly();
     } else {
         showStatus("Reopening audio on " + dev->displayName);
-        openAudio();
+        if (openAudio()) saveConfig();
     }
 }
 
@@ -1082,6 +1140,17 @@ void App::saveConfig() {
     config_.metronomeVolume = engine_->metronomeVolume();
     config_.outputGain = engine_->outputGain();
     config_.inputGain = engine_->inputGain();
+    const AudioDeviceInfo* storedOut =
+        activeOutputDeviceId_ >= 0
+            ? findDevice(activeOutputDeviceId_, false)
+            : findDevice(outputDeviceId_, false);
+    if (storedOut) {
+        config_.outputDeviceId = storedOut->id;
+        config_.outputDeviceName = storedOut->displayName;
+    }
+    config_.outputFirstChannel =
+        activeOutputDeviceId_ >= 0 ? activeOutputFirstChannel_
+                                   : outputFirstChannel_;
     const AudioDeviceInfo* storedIn =
         captureReady_ ? findDevice(activeInputDeviceId_, true)
                       : findDevice(inputDeviceId_, true);

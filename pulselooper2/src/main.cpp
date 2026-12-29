@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backend/backend_factory.hpp"
+#include "core/config.hpp"
 #include "core/debug_log.hpp"
 #include "ui/app.hpp"
 
@@ -20,15 +21,20 @@ void printUsage() {
     std::cout
         << "PulseLooper 2 — backend-agnostic audio looper\n\n"
         << "Usage:\n"
-        << "  pulselooper2 [workspace]                 launch the TUI\n"
-        << "  pulselooper2 --tui [workspace] [backend] launch the TUI\n"
+        << "  pulselooper2 [workspace] [backend]        launch the TUI\n"
+        << "  pulselooper2 --tui [workspace] [backend]  launch the TUI\n"
+        << "  pulselooper2 --backend <spec> [workspace] launch the TUI with backend\n"
         << "  pulselooper2 --list-backends\n"
-        << "  pulselooper2 --list-audio [backend]      (default: rtaudio)\n"
+        << "  pulselooper2 --list-audio [backend]      (default: auto)\n"
         << "  pulselooper2 --list-midi [backend]       (default: rtmidi)\n"
-        << "  pulselooper2 --tone [backend] [seconds]  (default: rtaudio, 1s)\n"
+        << "  pulselooper2 --tone [backend] [seconds]  (default: auto, 1s)\n"
         << "  pulselooper2 --help\n\n"
-        << "Audio backends: rtaudio, rtaudio:alsa, rtaudio:pulse, rtaudio:jack, rtaudio:pipe\n"
-        << "MIDI backends:  rtmidi\n";
+        << "Audio backends: auto, pipewire, pipewire-app, rtaudio, rtaudio:alsa,\n"
+        << "                rtaudio:pulse, rtaudio:jack, rtaudio:pipe\n"
+        << "MIDI backends:  rtmidi\n\n"
+        << "An explicit TUI backend is saved in ~/.pulselooper2 and reused on the\n"
+        << "next launch when no backend argument is given. `auto` prefers the native\n"
+        << "PipeWire backend when available, then falls back to RtAudio.\n";
 }
 
 // C libraries (ALSA, RtAudio, PulseAudio...) write directly to stderr, which
@@ -53,20 +59,49 @@ void reportOnTty(const std::string& message) {
     if (tty) tty << message << "\n";
 }
 
-int runTui(const std::string& workspace, const std::string& backendSpec) {
+int runTui(const std::string& workspace, const std::string& cliBackendSpec) {
     pl::debugLogInit();
     redirectStderrToLog();
+
+    pl::GlobalConfig config;
+    std::string configError;
+    pl::loadGlobalConfig(config, configError);
+    if (!configError.empty()) {
+        pl::debugLog("main: config load warning: " + configError);
+    }
+    std::string wantedBackend =
+        config.audioBackend.empty() ? std::string("auto") : config.audioBackend;
+    if (!cliBackendSpec.empty()) {
+        wantedBackend = cliBackendSpec;
+    } else {
+        pl::debugLog("main: using configured backend=" + wantedBackend);
+    }
+
     pl::debugLog("main: launch TUI workspace=" + workspace +
-                 " backendSpec=" + backendSpec +
+                 " backendSpec=" + wantedBackend +
                  " (stderr -> " + kStderrLogPath + ")");
     std::string error;
-    auto backend = pl::createAudioBackend(backendSpec, error);
+    auto backend = pl::createAudioBackend(wantedBackend, error);
     if (!backend) {
         pl::debugLog("main: backend creation FAILED: " + error);
         reportOnTty("Error: " + error);
         return 1;
     }
-    pl::ui::App app(workspace, backendSpec, std::move(backend));
+    if (!cliBackendSpec.empty()) {
+        // Explicit CLI backend becomes the persisted default for next
+        // launches (only after it was validated successfully).
+        config.audioBackend = cliBackendSpec;
+        std::string saveError;
+        if (!pl::saveGlobalConfig(config, saveError)) {
+            pl::debugLog("main: persist CLI backend FAILED: " + saveError);
+        } else {
+            pl::debugLog("main: persisted CLI backend=" + cliBackendSpec);
+        }
+    }
+    const std::string runtimeSpec = backend->name();
+    pl::debugLog("main: backend created spec=" + wantedBackend +
+                 " runtime=" + runtimeSpec);
+    pl::ui::App app(workspace, runtimeSpec, std::move(backend));
     return app.run();
 }
 
@@ -186,35 +221,46 @@ int playTone(const std::string& spec, double seconds) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        return runTui("/tmp/pulselooper2", "rtaudio");
+        return runTui("/tmp/pulselooper2", "");
     }
     std::string cmd = argv[1];
     if (cmd == "--help" || cmd == "-h") {
         printUsage();
         return 0;
     }
+    if (cmd == "--backend" || cmd == "--audio" || cmd == "--audio-backend") {
+        if (argc < 3) {
+            std::cerr << "Error: " << cmd << " requires a backend spec\n";
+            printUsage();
+            return 1;
+        }
+        const std::string workspace = argc > 3 ? argv[3] : "/tmp/pulselooper2";
+        return runTui(workspace, argv[2]);
+    }
     if (cmd == "--tui") {
         const std::string workspace = argc > 2 ? argv[2] : "/tmp/pulselooper2";
-        const std::string backend = argc > 3 ? argv[3] : "rtaudio";
+        // No backend argument => use the persisted/config default (auto).
+        const std::string backend = argc > 3 ? argv[3] : "";
         return runTui(workspace, backend);
     }
     if (cmd == "--list-backends") {
         return listBackends();
     }
     if (cmd == "--list-audio") {
-        return listAudio(argc > 2 ? argv[2] : "rtaudio");
+        return listAudio(argc > 2 ? argv[2] : "auto");
     }
     if (cmd == "--list-midi") {
         return listMidi(argc > 2 ? argv[2] : "rtmidi");
     }
     if (cmd == "--tone") {
-        std::string spec = argc > 2 ? argv[2] : "rtaudio";
+        std::string spec = argc > 2 ? argv[2] : "auto";
         double seconds = argc > 3 ? std::atof(argv[3]) : 1.0;
         if (seconds <= 0.0) seconds = 1.0;
         return playTone(spec, seconds);
     }
     if (!cmd.empty() && cmd[0] != '-') {
-        return runTui(cmd, argc > 2 ? argv[2] : "rtaudio");
+        // Existing syntax: pulselooper2 [workspace] [backend].
+        return runTui(cmd, argc > 2 ? argv[2] : "");
     }
     std::cerr << "Unknown option: " << cmd << "\n";
     printUsage();

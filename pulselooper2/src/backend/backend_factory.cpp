@@ -4,7 +4,7 @@
 #include <cctype>
 
 #include "core/debug_log.hpp"
-#include "pipewire_app_backend.hpp"
+#include "pipewire_backend.hpp"
 #include "rtaudio_backend.hpp"
 #include "rtmidi_backend.hpp"
 
@@ -16,11 +16,31 @@ std::string toLower(std::string s) {
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
+
+std::unique_ptr<AudioBackend> createRtAudioAuto() {
+    // Prefer sound-server APIs (Pulse/PipeWire-Pulse, native PipeWire, JACK)
+    // so devices owned by the server are not skipped as busy ALSA PCMs.
+    for (const char* api : {"pulse", "pipe", "jack", "alsa"}) {
+        auto candidate = std::make_unique<RtAudioBackend>(api);
+        std::string probeError;
+        auto devices = candidate->listDevices(probeError);
+        if (!devices.empty()) {
+            debugLog(std::string("Audio backend auto-selected: rtaudio:") +
+                     api + " (" + std::to_string(devices.size()) +
+                     " devices)");
+            return candidate;
+        }
+        debugLog(std::string("Audio API rtaudio:") + api +
+                 " unavailable: " + probeError);
+    }
+    debugLog("Audio backend auto-selection found no devices, falling back to rtaudio default");
+    return std::make_unique<RtAudioBackend>();
+}
 } // namespace
 
 std::vector<std::string> availableAudioBackends() {
-    return {"rtaudio", "rtaudio:alsa", "rtaudio:pulse", "rtaudio:jack",
-            "rtaudio:pipe", "pipewire-app"};
+    return {"auto", "pipewire", "pipewire-app", "rtaudio", "rtaudio:alsa",
+            "rtaudio:pulse", "rtaudio:jack", "rtaudio:pipe"};
 }
 
 std::vector<std::string> availableMidiBackends() {
@@ -29,33 +49,55 @@ std::vector<std::string> availableMidiBackends() {
 
 bool isApplicationStreamDeviceId(int id) { return isAppStreamId(id); }
 
+bool audioBackendHandlesApplicationStreams(const std::string& spec) {
+    const std::string lower = toLower(spec);
+    return lower == "pipewire" || lower == "pipewire-app";
+}
+
 std::unique_ptr<AudioBackend> createAudioBackend(const std::string& spec,
                                                  std::string& error) {
     error.clear();
     std::string lower = toLower(spec);
-    if (lower == "rtaudio") {
-        // "rtaudio" without an explicit API auto-selects the best available
-        // API. Prefer sound-server APIs (Pulse/PipeWire-Pulse, PipeWire
-        // native, JACK) so the device list matches pulsemixer/PipeWire and
-        // devices owned by the server are not skipped as busy ALSA PCMs.
-        for (const char* api : {"pulse", "pipe", "jack", "alsa"}) {
-            auto candidate = std::make_unique<RtAudioBackend>(api);
+    if (lower.empty() || lower == "auto") {
+        // Native PipeWire first on Linux when the server exposes usable
+        // devices, then the portable RtAudio auto-selection chain.
+#ifdef PL_HAVE_PIPEWIRE
+        {
+            auto candidate = std::make_unique<PipeWireBackend>(false);
             std::string probeError;
             auto devices = candidate->listDevices(probeError);
             if (!devices.empty()) {
-                debugLog(std::string("Audio backend auto-selected: rtaudio:") +
-                         api + " (" + std::to_string(devices.size()) +
-                         " devices)");
+                debugLog("Audio backend auto-selected: pipewire (" +
+                         std::to_string(devices.size()) + " devices)");
                 return candidate;
             }
-            debugLog(std::string("Audio API rtaudio:") + api +
-                     " unavailable: " + probeError);
+            debugLog("Audio backend pipewire unavailable/empty: " +
+                     (probeError.empty() ? std::string("no devices")
+                                         : probeError));
         }
-        debugLog("Audio backend auto-selection found no devices, falling back to rtaudio default");
-        return std::make_unique<RtAudioBackend>();
+#else
+        debugLog("Audio backend pipewire unavailable: not compiled");
+#endif
+        return createRtAudioAuto();
+    }
+    if (lower == "rtaudio") {
+        return createRtAudioAuto();
+    }
+    if (lower == "pipewire") {
+#ifdef PL_HAVE_PIPEWIRE
+        return std::make_unique<PipeWireBackend>(false);
+#else
+        error = "PipeWire support not compiled (install libpipewire-0.3-dev)";
+        return nullptr;
+#endif
     }
     if (lower == "pipewire-app") {
-        return std::make_unique<PipeWireAppBackend>();
+#ifdef PL_HAVE_PIPEWIRE
+        return std::make_unique<PipeWireBackend>(true);
+#else
+        error = "PipeWire support not compiled (install libpipewire-0.3-dev)";
+        return nullptr;
+#endif
     }
     if (lower.rfind("rtaudio:", 0) == 0) {
         std::string api = lower.substr(8);
@@ -71,7 +113,8 @@ std::unique_ptr<AudioBackend> createAudioBackend(const std::string& spec,
         return backend;
     }
     error = "unknown audio backend '" + spec +
-            "' (available: rtaudio, rtaudio:<api>)";
+            "' (available: auto, pipewire, pipewire-app, rtaudio, "
+            "rtaudio:<api>)";
     return nullptr;
 }
 
