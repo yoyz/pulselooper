@@ -119,6 +119,10 @@ void TempoClock::syncBeatTo(double targetBeat, double gain) {
     if (!std::isfinite(next) || next < 0.0) next = std::max(0.0, t);
     exactBeat_.store(next);
     publishBeatDerived(next);
+    // Keep beat-crossing history coherent with the corrected phase so the
+    // next advance() only reports beats crossed after this correction (same
+    // invariant as setExactBeat()).
+    lastTotalBeats_.store(static_cast<int>(std::floor(next)));
     unlockState();
 }
 

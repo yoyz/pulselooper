@@ -333,8 +333,8 @@ bool LooperEngine::openCaptureWithBackend(const CaptureStreamConfig& config,
     inputRightChannel_.store(pairRight, std::memory_order_release);
     captureSampleRate_.store(gotRate, std::memory_order_release);
     capturePrerollUnderrun_.store(false, std::memory_order_release);
-    lastLoggedCaptureChannels_ = 0;
-    lastLoggedCaptureRate_ = 0;
+    lastLoggedCaptureChannels_.store(0, std::memory_order_relaxed);
+    lastLoggedCaptureRate_.store(0, std::memory_order_relaxed);
     lastCaptureConfig_ = config;
     lastCaptureConfig_.inputChannels = effectiveChannels;
     lastCaptureConfig_.sampleRate = gotRate;
@@ -1018,9 +1018,23 @@ RecordAction LooperEngine::toggleRecord(int bufferId) {
         std::max(1, std::min(64, buf->lengthBeats.load(std::memory_order_acquire)));
     const double bpm =
         std::max(30.0, std::min(300.0, clock_.effectiveBpm()));
-    const double sampleRate = clock_.sampleRate() > 0
-                                  ? static_cast<double>(clock_.sampleRate())
-                                  : 44100.0;
+    const unsigned int outputRate =
+        clock_.sampleRate() > 0 ? clock_.sampleRate() : 44100;
+    // Recording clips are stored and played at the output clock rate; the
+    // capture ring/copy timeline is indexed at captureSampleRate_. If the
+    // capture backend negotiated a different rate, frames would map to the
+    // wrong musical length, so refuse to arm until both rates match.
+    if (captureStreamOpen()) {
+        const unsigned int capRate =
+            captureSampleRate_.load(std::memory_order_acquire);
+        if (capRate > 0 && capRate != outputRate) {
+            debugLog("engine.toggleRecord: capture rate " +
+                     std::to_string(capRate) + " != output rate " +
+                     std::to_string(outputRate) + ", refusing arm");
+            return RecordAction::None;
+        }
+    }
+    const double sampleRate = static_cast<double>(outputRate);
     const double framesPerBeat = sampleRate * 60.0 / bpm;
     std::size_t targetFrames = static_cast<std::size_t>(
         std::llround(framesPerBeat * static_cast<double>(lengthBeats)));
@@ -1178,6 +1192,29 @@ void LooperEngine::flushAudioOverflow() {
         }
         retiredOverflowCount_ -= moved;
     }
+    // Reclaim the last-resort emergency slots once the UI queue has room
+    // again. Moving them into retiredQueue_ never frees memory on the audio
+    // thread; the UI releases them on its next drain.
+    std::size_t emergencyMoved = 0;
+    while (emergencyMoved < emergencyRetiredCount_) {
+        if (!retiredQueue_.push(
+                std::move(emergencyRetired_[emergencyMoved]))) {
+            break;
+        }
+        ++emergencyMoved;
+    }
+    if (emergencyMoved > 0) {
+        for (std::size_t j = emergencyMoved; j < emergencyRetiredCount_;
+             ++j) {
+            emergencyRetired_[j - emergencyMoved] =
+                std::move(emergencyRetired_[j]);
+        }
+        for (std::size_t j = emergencyRetiredCount_ - emergencyMoved;
+             j < emergencyRetiredCount_; ++j) {
+            emergencyRetired_[j].reset();
+        }
+        emergencyRetiredCount_ -= emergencyMoved;
+    }
     std::size_t finalizedMoved = 0;
     while (finalizedMoved < finalizedOverflowCount_) {
         if (!finalizedEvents_.push(std::move(finalizedOverflow_[finalizedMoved]))) {
@@ -1213,6 +1250,11 @@ void LooperEngine::retireVoid(std::shared_ptr<const void> ptr) {
     if (emergencyRetiredCount_ < kEmergencyRetiredSlots) {
         emergencyRetired_[emergencyRetiredCount_++] = std::move(ptr);
     }
+    // If every bounded slot is full, the local shared_ptr releases at scope
+    // exit on the audio thread. This requires >1408 undrained retirements
+    // (pathological UI stall) and is the only possible last-resort behavior
+    // without allocating in the callback. Normal recovery drains the
+    // emergency slots via flushAudioOverflow() on the UI thread.
 }
 
 void LooperEngine::retireClip(AudioClipPtr clip) {
@@ -1799,6 +1841,9 @@ bool LooperEngine::tryFinalizeRecordingAudio() {
 
     const int id = recordingBufferId();
     const bool discard = finalizeDiscard_;
+    // Note: the buffer state is only cleared below if it still belongs to the
+    // aborted recording; pasteBuffer() may already have installed another
+    // state and clip for this slot via commands.
     finalizeRequested_ = false;
     finalizeDiscard_ = false;
     captureTargetSamples_.store(nullptr, std::memory_order_release);
@@ -1866,7 +1911,18 @@ bool LooperEngine::tryFinalizeRecordingAudio() {
                   id, captured, target, elapsedMs, latencyComp,
                   prerollUnderrun ? 1 : 0);
     } else {
-        if (buf) buf->state.store(BufferState::Empty, std::memory_order_release);
+        if (buf) {
+            const BufferState current =
+                buf->state.load(std::memory_order_acquire);
+            // pasteBuffer() may have replaced the recording buffer's state
+            // (e.g. Stopped) before the discard command is processed. Only
+            // clear states that still belong to the aborted recording.
+            if (current == BufferState::Recording ||
+                current == BufferState::Armed) {
+                buf->state.store(BufferState::Empty,
+                                 std::memory_order_release);
+            }
+        }
         if (clip) retireMutableClip(std::move(clip));
         logFormat("engine.finalizeRecording: buf=%d captured=%zu target=%zu "
                   "discard=%d prerollUnderrun=%d -> %s",
@@ -2166,15 +2222,23 @@ void LooperEngine::process(float* output, const float* input,
         const unsigned int capCh = inputChannels_.load(std::memory_order_acquire);
         const unsigned int capRate =
             captureSampleRate_.load(std::memory_order_acquire);
-        const bool channelsChanged =
-            capCh > 0 && capCh != lastLoggedCaptureChannels_;
-        const bool rateChanged =
-            capRate > 0 && capRate != lastLoggedCaptureRate_;
+        const unsigned int lastCh =
+            lastLoggedCaptureChannels_.load(std::memory_order_relaxed);
+        const unsigned int lastRate =
+            lastLoggedCaptureRate_.load(std::memory_order_relaxed);
+        const bool channelsChanged = capCh > 0 && capCh != lastCh;
+        const bool rateChanged = capRate > 0 && capRate != lastRate;
         if (channelsChanged || rateChanged) {
             logFormat("engine.captureFormat: channels=%u rate=%u outputRate=%u",
                       capCh, capRate, clock_.sampleRate());
-            if (capCh > 0) lastLoggedCaptureChannels_ = capCh;
-            if (capRate > 0) lastLoggedCaptureRate_ = capRate;
+            if (capCh > 0) {
+                lastLoggedCaptureChannels_.store(capCh,
+                                                 std::memory_order_relaxed);
+            }
+            if (capRate > 0) {
+                lastLoggedCaptureRate_.store(capRate,
+                                             std::memory_order_relaxed);
+            }
         }
     }
 

@@ -838,6 +838,12 @@ struct PipeWireBackend::Impl {
     static constexpr unsigned int kChunkFrames = 512;
 
     void waitActiveCallbacks() {
+        // Deliberate teardown barrier: detachCallbackInternal() clears
+        // callbackEnabled before calling this, so no new user callback can
+        // start. We wait until every in-flight process callback has returned
+        // before clearing callback/destroying the stream. A bounded timeout
+        // that continued teardown would let an in-flight callback observe a
+        // destroyed callback target (use-after-free).
         int spins = 0;
         while (activeCallbacks.load(std::memory_order_acquire) > 0) {
             if (++spins < 1000) {
@@ -881,23 +887,32 @@ struct PipeWireBackend::Impl {
     }
 
     static void updateLatency(Impl& self) {
+        // pw_stream_get_time_n() is documented RT-safe in libpipewire and is
+        // read from the process callback.
         pw_time t{};
         if (pw_stream_get_time_n(self.stream, &t, sizeof(t)) != 0) return;
         if (t.rate.num == 0 || t.rate.denom == 0) return;
         double seconds = 0.0;
+        // pw_time.delay (like ticks) is in the graph clock domain given by
+        // t.rate (normally 1/graph sample rate).
         if (t.delay > 0) {
             seconds = static_cast<double>(t.delay) *
                       static_cast<double>(t.rate.num) /
                       static_cast<double>(t.rate.denom);
         }
-        // queued/buffered are expressed in stream frames (our pw_buffer.size
-        // is set to the frame count for playback; PipeWire reports the same
-        // for capture). They cover resampler/queued data not counted by delay.
+        // pw_time.queued sums our pw_buffer.size values and pw_time.buffered
+        // counts resampler frames. Both are in the stream buffer format
+        // domain (frames at the negotiated client format rate), not in the
+        // graph domain t.rate. Convert them with the negotiated client rate,
+        // falling back to the requested rate before format negotiation.
         const double queuedFrames =
             static_cast<double>(t.queued) + static_cast<double>(t.buffered);
+        const unsigned int negotiated =
+            self.negotiatedRate.load(std::memory_order_acquire);
+        const unsigned int effectiveRate =
+            negotiated > 0 ? negotiated : self.requestedRate;
         const double streamRate =
-            self.requestedRate > 0 ? static_cast<double>(self.requestedRate)
-                                   : 48000.0;
+            effectiveRate > 0 ? static_cast<double>(effectiveRate) : 48000.0;
         if (queuedFrames > 0.0 && streamRate > 0.0) {
             seconds += queuedFrames / streamRate;
         }
@@ -918,6 +933,13 @@ struct PipeWireBackend::Impl {
                 spa_data& d = buffer->buffer->datas[0];
                 if (d.data) {
                     if (self->isOutput) {
+                        // PipeWire buffers are interleaved at the fixed client
+                        // stream width (streamChannels). The engine callback
+                        // produces config.outputChannels channels; when
+                        // outputScatter is enabled, render into scratch and
+                        // copy that window to outputMapFirst in the stream
+                        // buffer. frame count comes from the buffer/requested
+                        // quantum, not from the requested bufferFrames value.
                         const unsigned int channels =
                             self->streamChannels > 0 ? self->streamChannels : 1;
                         const unsigned int stride =
@@ -1012,6 +1034,13 @@ struct PipeWireBackend::Impl {
                             buffer->size = 0;
                         }
                     } else {
+                        // Capture uses the negotiated client format. PipeWire
+                        // may call process with a variable frame count (graph
+                        // quantum); those frames are still at the negotiated
+                        // sample rate exposed by sampleRate(), not at a
+                        // guessed rate derived from bufferFrames. The engine
+                        // consumes the frame count it is given and timestamps
+                        // capture in seconds using sampleRate().
                         unsigned int channels =
                             self->negotiatedChannels.load(
                                 std::memory_order_acquire);
@@ -1115,6 +1144,14 @@ struct PipeWireBackend::Impl {
         if (!self || id != SPA_PARAM_Format || !param) return;
         spa_audio_info_raw info{};
         if (spa_format_audio_raw_parse(param, &info) < 0) return;
+        // EnumFormat advertises one fixed client format (rate and channel
+        // count). The stream adapter converts between that client format and
+        // the graph format, so the negotiated client rate/channels reported
+        // here are what the process callback buffers use. Input processing
+        // reads negotiatedChannels for its stride; output keeps the fixed
+        // interleaved layout computed at open time (streamChannels,
+        // outputMapFirst, scratch) because the client format was constrained
+        // to that layout.
         if (info.rate > 0) {
             self->negotiatedRate.store(info.rate, std::memory_order_release);
             self->actualSampleRate.store(info.rate, std::memory_order_release);
@@ -1342,6 +1379,18 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
     unsigned int inputPackFirst = 0;
     unsigned int inputPackChannels = 0;
 
+    // Channel layout model:
+    // - streamChannels is the interleaved client format exchanged with
+    //   PipeWire (bounded by min(device channels, SPA_AUDIO_MAX_CHANNELS)).
+    // - config.outputChannels/config.inputChannels are the engine callback
+    //   widths (2 for stereo output; full device width or requested pair for
+    //   capture).
+    // - outputScatter maps the callback pair to outputFirstChannel inside
+    //   the wider device layout; inputPack extracts requested channels from
+    //   the device layout into a compact callback buffer.
+    // The scatter/pack scratch below is deliberately sized with the callback
+    // width, not with streamChannels; copy loops bound the stream index
+    // against `channels` before writing.
     if (wantOutput) {
         const unsigned int outCh = config.outputChannels;
         const unsigned int first = config.outputFirstChannel;
@@ -1452,6 +1501,11 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
                   static_cast<double>(requestedRate)
             : 0.0;
     self.latencyMs.store(fallbackLatency, std::memory_order_release);
+    // Scratch holds interleaved callback-width frames (config.outputChannels
+    // for scatter output, inputPackChannels for packed input). It is
+    // preallocated on the UI thread; the audio callback only fills/copies it.
+    // The stream layout may have more channels (streamChannels), which is why
+    // scatter/pack loops perform explicit bounds checks.
     self.scratch.clear();
     if (wantOutput && outputScatter) {
         self.scratch.assign(
@@ -1497,6 +1551,12 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
         return false;
     }
 
+    // Request the node latency as a node property before connecting. This is
+    // the libpipewire mechanism for stream latency: there is no separate
+    // post-connect "update timing params" call (pw_stream_get_time_n() only
+    // reads timing back). The graph may still run a different quantum/frame
+    // count per process callback depending on the device and other nodes;
+    // callbacks handle the frame count they receive at the negotiated rate.
     char latencyStr[64];
     std::snprintf(latencyStr, sizeof(latencyStr), "%u/%u", requestedBuffer,
                   requestedRate);
@@ -1551,6 +1611,10 @@ bool PipeWireBackend::openStream(const AudioStreamConfig& config,
     pw_stream_add_listener(self.stream, &self.streamListener, &Impl::events(),
                            &self);
 
+    // Raw audio format pod: fixed header plus at most
+    // SPA_AUDIO_MAX_CHANNELS (64) 4-byte position values (~256 bytes plus
+    // small overhead), well under 1024 bytes. positionsUsableForStream()
+    // rejects mismatched/AUX position lists before info.position is filled.
     std::uint8_t podBuffer[1024];
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(podBuffer, sizeof(podBuffer));
     spa_audio_info_raw info{};
@@ -1627,6 +1691,11 @@ void PipeWireBackend::startStream() {
     if (started < 0) {
         debugLog(std::string("PipeWireBackend thread_loop_start failed: ") +
                  spa_strerror(started));
+        // Roll back the activation: otherwise the stream stays active on the
+        // server while streamRunning is false and no loop thread drains it.
+        pw_thread_loop_lock(self.loop);
+        pw_stream_set_active(self.stream, false);
+        pw_thread_loop_unlock(self.loop);
         return;
     }
     self.streamRunning = true;

@@ -1213,7 +1213,11 @@ void App::persistPendingRecording() {
             metadataDirty_ = true;
         }
     }
-    if (metadataDirty_) {
+    // RAW files are the source of truth for buffer audio: metadata is only
+    // flushed once every dirty RAW has been written successfully (failed ids
+    // stay in dirtyRawBuffers_ and are retried). Otherwise session.json could
+    // describe a PLAYING buffer whose buffer_XX.raw does not exist yet.
+    if (metadataDirty_ && dirtyRawBuffers_.empty()) {
         if (saveSessionMetadata(*engine_, workspace_, err)) {
             metadataDirty_ = false;
             debugLog("Auto-saved session metadata");

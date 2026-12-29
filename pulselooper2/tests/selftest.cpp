@@ -1197,6 +1197,79 @@ void testClockMultipleDownbeatsAndCoherence() {
           static_cast<int>(std::floor(clock2.exactBeat())));
     CHECK(clock2.midiTicks() ==
           static_cast<std::int64_t>(std::floor(clock2.exactBeat() * 24.0)));
+
+    // syncBeatTo must also resynchronise lastTotalBeats_ so the next advance
+    // does not replay beats that were already crossed by the phase jump.
+    pl::TempoClock syncClock;
+    syncClock.setSampleRate(44100);
+    syncClock.setBpm(240.0); // 1 beat = 11025 frames
+    syncClock.setTimeSignature("4/4");
+    syncClock.setExactBeat(0.0);
+    syncClock.syncBeatTo(3.5, 1.0);
+    const auto syncEvents = syncClock.advance(64);
+    CHECK(!syncEvents.beat);
+    CHECK(syncEvents.crossingCount == 0);
+}
+
+void testPasteDuringRecordingPreservesState() {
+    pl::LooperEngine engine;
+    engine.clock().setSampleRate(44100);
+    engine.clock().setBpm(120.0);
+    engine.clock().setTimeSignature("4/4");
+    engine.setInputLayout(2, 0, 1);
+
+    engine.setBufferAudio(1, {0.1f, 0.2f, 0.3f, 0.4f});
+    engine.buffers()[0].name = "Loop";
+    engine.buffers()[0].state.store(pl::BufferState::Stopped);
+    engine.copyBuffer(1);
+
+    auto* target = engine.findBuffer(2);
+    CHECK(target != nullptr);
+    target->lengthBeats.store(1);
+    CHECK(engine.toggleRecord(2) == pl::RecordAction::Armed);
+    const unsigned int block = 256;
+    std::vector<float> out(block * 2, 0.0f);
+    std::vector<float> in(block * 2, 0.25f);
+    render(engine, out, in.data(), block);
+    CHECK(engine.recordingBufferId() == 2);
+    CHECK(target->state.load() == pl::BufferState::Recording);
+
+    CHECK(engine.pasteBuffer(2));
+    render(engine, out, in.data(), block);
+    CHECK(engine.recordingBufferId() == -1);
+    CHECK(target->state.load() == pl::BufferState::Stopped);
+    CHECK(target->name == "Loop");
+}
+
+void testRecordRateMismatchRejected() {
+    auto outBackend = std::make_unique<FakeAudioBackend>();
+    pl::LooperEngine engine(std::move(outBackend));
+    engine.clock().setSampleRate(44100);
+    engine.clock().setBpm(120.0);
+    engine.clock().setTimeSignature("4/4");
+    engine.setInputLayout(2, 0, 1);
+
+    std::string error;
+    pl::EngineStreamConfig outCfg;
+    outCfg.outputChannels = 2;
+    outCfg.inputChannels = 0;
+    outCfg.sampleRate = 44100;
+    outCfg.bufferFrames = 512;
+    CHECK(engine.openStream(outCfg, error));
+
+    auto capBackend = std::make_unique<FakeAudioBackend>();
+    capBackend->sampleRateOverride = 48000;
+    pl::CaptureStreamConfig capCfg;
+    capCfg.inputChannels = 2;
+    capCfg.sampleRate = 44100;
+    capCfg.bufferFrames = 512;
+    CHECK(engine.openCaptureStream(std::move(capBackend), capCfg, error));
+
+    // The capture stream negotiates 48 kHz while the output clock runs at
+    // 44.1 kHz: arming would create a clip with the wrong frame count.
+    CHECK(engine.toggleRecord(1) == pl::RecordAction::None);
+    CHECK(engine.armedBufferId() == -1);
+    CHECK(engine.findBuffer(1)->state.load() == pl::BufferState::Empty);
 }
 
 void testMeterBoundsAndChannelPairClamp() {
@@ -1583,6 +1656,8 @@ int main() {
     testSessionPersistence();
     testSessionLoadValidationAndReset();
     testBufferCopyPaste();
+    testPasteDuringRecordingPreservesState();
+    testRecordRateMismatchRejected();
     testExportWav();
     testGlobalConfig();
     testSeparateCaptureStream();

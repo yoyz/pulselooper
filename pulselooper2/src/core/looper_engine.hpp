@@ -441,8 +441,11 @@ private:
     std::atomic<double> measuredOutputLatencyMs_{0.0};
     std::atomic<unsigned int> captureSampleRate_{0};
     std::atomic<bool> capturePrerollUnderrun_{false};
-    unsigned int lastLoggedCaptureChannels_ = 0;
-    unsigned int lastLoggedCaptureRate_ = 0;
+    // Capture format logging state: reset by the UI when a capture stream is
+    // reopened (openCaptureOnly keeps the output stream running) and updated
+    // by the output audio thread when it logs format changes.
+    std::atomic<unsigned int> lastLoggedCaptureChannels_{0};
+    std::atomic<unsigned int> lastLoggedCaptureRate_{0};
 
     // Audio-thread cache for seqlock snapshot reads (bounded retry, no spin).
     std::array<TrackSnapshot, kMaxBuffers> cachedTracks_{};
